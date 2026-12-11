@@ -18,6 +18,10 @@ rather than in a particular place.
 
 Workspace arguments accept a number such as `9` or a named selector such as
 `name:code`. Quote selectors that contain spaces. Special workspaces are excluded.
+When Omarchy's per-monitor workspace blocks are active
+(`~/.local/state/omarchy/monitors/workspaces`), CLI commands take the underlying
+Hyprland workspace id (e.g. `11` for slot 1 on block 1, or `121` on block 12), listed by
+`workspace-layout status` and `workspace-layout json`.
 
 ```bash
 omarchy-shell workspace-layout workspace name:code
@@ -148,7 +152,7 @@ $ omarchy-shell workspace-layout swap 2 7
 swapping workspace 2 and workspace 7
 ```
 
-Numbered workspaces only, 1 to 99, on Hyprland 0.56 or newer. Swapping the
+Numbered workspaces only, on Hyprland 0.56 or newer. Swapping the
 same two again puts everything back. The reply comes when Hyprland has been
 asked; a swap it refuses is logged by the shell and changes nothing on disk.
 Omarchy's own Super+L files for the two numbers are removed, since they would

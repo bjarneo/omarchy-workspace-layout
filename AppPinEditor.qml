@@ -13,6 +13,7 @@ Column {
   property bool opened: false
   property string original: ""
   property string workspace: ""
+  property string workspaceDisplay: ""
   property string error: ""
   readonly property bool editing: classInput.activeFocus || nameInput.activeFocus
     || commandInput.activeFocus || slotsInput.activeFocus || groupInput.activeFocus
@@ -51,7 +52,7 @@ Column {
   Keys.onEscapePressed: root.close()
 
   Text {
-    text: "App on workspace " + Model.workspaceLabel(root.workspace)
+    text: "App on workspace " + (root.workspaceDisplay !== "" ? root.workspaceDisplay : Model.workspaceLabel(root.workspace))
     textFormat: Text.PlainText
     color: root.foreground
     font.family: Style.font.family

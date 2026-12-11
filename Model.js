@@ -1227,6 +1227,10 @@ function renamedWorkspaces(config, renames) {
   return changed ? draft : null
 }
 
+var MAX_WORKSPACE_ID = 999999
+var MONITOR_SLOTS = 10
+var MAX_MONITOR_BLOCK = Math.floor((MAX_WORKSPACE_ID - MONITOR_SLOTS) / MONITOR_SLOTS)
+
 function workspaceLabel(value) {
   var key = normalizeWorkspaceKey(value)
   return key && key.indexOf("name:") === 0 ? key.slice(5) : key
@@ -1237,8 +1241,98 @@ function normalizeWorkspaceId(value) {
   if (!isFiniteNumber(n)) return null
   if (Math.round(n) !== n) return null
   n = Math.round(n)
-  if (n < 1 || n > 99) return null
+  if (n < 1 || n > MAX_WORKSPACE_ID) return null
   return String(n)
+}
+
+function normalizeMonitorBlock(value) {
+  if (value === null || value === undefined || typeof value === "boolean") return null
+  if (typeof value === "string" && value.trim() === "") return null
+  var n = Number(value)
+  if (!isFiniteNumber(n) || Math.round(n) !== n) return null
+  n = Math.round(n)
+  if (n < 0 || n > MAX_MONITOR_BLOCK) return null
+  return n
+}
+
+// Parse Omarchy's per-monitor workspace block map (~/.local/state/omarchy/monitors/workspaces):
+//   <block>\t<connector>\t<identity>
+// Returns { connector -> block } for monitors currently plugged in.
+function parseMonitorBlocks(text) {
+  var out = {}
+  var lines = String(text || "").split("\n")
+  for (var i = 0; i < lines.length; i++) {
+    var fields = lines[i].split("\t")
+    if (fields.length < 3) continue
+    var connector = normalizeMonitorName(fields[1])
+    if (connector === null) continue
+    var block = normalizeMonitorBlock(fields[0])
+    if (block === null) continue
+    out[connector] = block
+  }
+  return out
+}
+
+function workspaceBlockOf(value) {
+  var id = normalizeWorkspaceId(value)
+  if (id === null) return -1
+  return Math.floor((Number(id) - 1) / MONITOR_SLOTS)
+}
+
+function workspaceSlotOf(value) {
+  var id = normalizeWorkspaceId(value)
+  if (id === null) return 0
+  return ((Number(id) - 1) % MONITOR_SLOTS) + 1
+}
+
+function blockWorkspaceIds(block) {
+  var b = normalizeMonitorBlock(block)
+  if (b === null) return []
+  var base = b * MONITOR_SLOTS
+  var ids = []
+  for (var i = 1; i <= MONITOR_SLOTS; i++) ids.push(String(base + i))
+  return ids
+}
+
+function mergeMonitorBlockOwners(liveMonitors, monitorBlocks) {
+  var out = {}
+  if (monitorBlocks && typeof monitorBlocks === "object") {
+    for (var mon in monitorBlocks) {
+      var monitor = normalizeMonitorName(mon)
+      if (monitor === null) continue
+      var ids = blockWorkspaceIds(monitorBlocks[mon])
+      for (var i = 0; i < ids.length; i++) out[ids[i]] = monitor
+    }
+  }
+  if (liveMonitors && typeof liveMonitors === "object") {
+    for (var key in liveMonitors) {
+      var name = normalizeMonitorName(liveMonitors[key])
+      if (name !== null) out[key] = name
+    }
+  }
+  return out
+}
+
+// Display label matching Omarchy's bar: slot 1..10 ("0" when compact for slot 10)
+// when per-monitor blocks are active, or the raw workspace number otherwise.
+// When `ownBlock` is provided and the workspace belongs to a different block
+// (a guest from an unplugged monitor), disambiguate it with `#<id>` so it
+// cannot collide with the monitor's own slots.
+function workspaceDisplayLabel(value, options) {
+  var key = normalizeWorkspaceKey(value)
+  if (key === null) return ""
+  if (key.indexOf("name:") === 0) return key.slice(5)
+  var opts = options || {}
+  if (!opts.perMonitor) {
+    return opts.compact && key === "10" ? "0" : key
+  }
+  var slot = workspaceSlotOf(key)
+  var ownBlock = normalizeMonitorBlock(opts.ownBlock)
+  if (ownBlock !== null && workspaceBlockOf(key) !== ownBlock) {
+    return opts.compact ? ("#" + key) : (slot + " (#" + key + ")")
+  }
+  if (opts.compact && slot === MONITOR_SLOTS) return "0"
+  return String(slot)
 }
 
 // An app pin's match string. Stored as the user gave it — the class picked
@@ -1517,7 +1611,9 @@ function parseOmarchyToggleLua(text) {
 
 function parseOmarchyToggleFiles(text) {
   var source = String(text || "")
-  var re = /workspace\s*=\s*"(\d+)"\s*,\s*layout\s*=\s*"([^"]+)"/g
+  // Newer Omarchy toggle files use `mode = "..."` instead of `layout = "..."`.
+  // Non-tiling modes such as `floating` are intentionally skipped by `isBuiltin`.
+  var re = /workspace\s*=\s*"(\d+)"\s*,\s*(?:layout|mode)\s*=\s*"([^"]+)"/g
   var out = []
   var match
   while ((match = re.exec(source)) !== null) {
@@ -2514,13 +2610,24 @@ function overviewWorkspaces(windows, focused) {
 
 // The lowest workspace number that the overview does not show, for its
 // "new workspace" card. Numbers only: a name is something the user gives.
-// Null when all 99 are in use.
-function freeWorkspace(taken) {
+// When `options.block` is set (Omarchy per-monitor workspaces), picks the
+// lowest free slot inside that monitor's block of ten.
+function freeWorkspace(taken, options) {
   var used = {}
   var list = taken instanceof Array ? taken : []
   for (var i = 0; i < list.length; i++) {
     var key = normalizeWorkspaceKey(list[i])
     if (key !== null) used[key] = true
+  }
+  var opts = options || {}
+  var b = normalizeMonitorBlock(opts.block)
+  if (b !== null) {
+    var base = b * MONITOR_SLOTS
+    for (var s = 1; s <= MONITOR_SLOTS; s++) {
+      var id = String(base + s)
+      if (!used[id]) return id
+    }
+    return null
   }
   for (var n = 1; n <= 99; n++) {
     if (!used[String(n)]) return String(n)
@@ -3274,7 +3381,7 @@ function layoutSpecLua(layout) {
 // every workspace the profile assigns *and* every workspace that exists right
 // now, so switching to a profile that assigns nothing still resets the
 // workspaces the previous profile had claimed.
-function managedWorkspaceIds(config, liveWorkspaceIds) {
+function managedWorkspaceIds(config, liveWorkspaceIds, monitorBlocks) {
   var profile = activeProfile(config)
   var ids = {}
   var key
@@ -3286,7 +3393,17 @@ function managedWorkspaceIds(config, liveWorkspaceIds) {
     if (normalized !== null) ids[normalized] = true
     if (normalized && normalized.indexOf("name:") === 0) hasNamedWorkspace = true
   }
-  if (!hasNamedWorkspace) {
+  var hasBlocks = false
+  if (monitorBlocks && typeof monitorBlocks === "object") {
+    for (var mon in monitorBlocks) {
+      if (normalizeMonitorName(mon) === null) continue
+      var blockIds = blockWorkspaceIds(monitorBlocks[mon])
+      if (blockIds.length === 0) continue
+      for (var b = 0; b < blockIds.length; b++) ids[blockIds[b]] = true
+      hasBlocks = true
+    }
+  }
+  if (!hasNamedWorkspace && !hasBlocks) {
     for (var w = 1; w <= 10; w++) ids[String(w)] = true
   }
 
@@ -3306,7 +3423,7 @@ function managedWorkspaceIds(config, liveWorkspaceIds) {
 // The whole runtime: engine, specs, registrations, and this profile's
 // workspace rules. Written to disk so it survives a restart, and eval'd
 // verbatim so it takes effect now.
-function generateLua(config, liveWorkspaceIds, workspaceMonitors) {
+function generateLua(config, liveWorkspaceIds, workspaceMonitors, monitorBlocks) {
   var normalized = normalizeConfig(config)
   var profile = activeProfile(normalized)
   var lines = [
@@ -3330,8 +3447,8 @@ function generateLua(config, liveWorkspaceIds, workspaceMonitors) {
   }
   lines.push("")
 
-  var workspaces = managedWorkspaceIds(normalized, liveWorkspaceIds)
-  var screens = (workspaceMonitors && typeof workspaceMonitors === "object") ? workspaceMonitors : {}
+  var workspaces = managedWorkspaceIds(normalized, liveWorkspaceIds, monitorBlocks)
+  var screens = mergeMonitorBlockOwners(workspaceMonitors, monitorBlocks)
   lines.push("W.begin_workspaces()")
   for (i = 0; i < workspaces.length; i++) {
     if (!isWorkspaceManaged(normalized, workspaces[i], screens[workspaces[i]])) continue
@@ -3647,11 +3764,11 @@ function statusLine(config, workspaceId, monitorName) {
 // The whole picture as data, for `workspace-layout json`. Everything a script
 // could want to read without parsing the config file itself — including how
 // each workspace currently resolves, which the file does not say.
-function stateJson(config, workspaceMonitors, liveWorkspaceIds) {
+function stateJson(config, workspaceMonitors, liveWorkspaceIds, monitorBlocks) {
   var normalized = normalizeConfig(config)
   var profile = activeProfile(normalized)
-  var screens = (workspaceMonitors && typeof workspaceMonitors === "object") ? workspaceMonitors : {}
-  var ids = managedWorkspaceIds(normalized, liveWorkspaceIds)
+  var screens = mergeMonitorBlockOwners(workspaceMonitors, monitorBlocks)
+  var ids = managedWorkspaceIds(normalized, liveWorkspaceIds, monitorBlocks)
   var i
 
   var workspaces = []
@@ -3761,10 +3878,24 @@ function hyprctlEvalArgs(lua) {
 }
 
 // Hyprland has no "focus this workspace" IPC that Quickshell exposes directly,
-// so the bar's `run` shell is the shortest honest path.
-function focusWorkspaceCommand(workspaceId) {
+// so the bar's `run` shell is the shortest honest path. When per-monitor
+// workspace blocks are active and the target is in the monitor's own block,
+// delegate to `o.workspaces.focus(slot, monitor)` so the monitor is focused
+// and reclaimed the same way Omarchy's own workspace bar does.
+function focusWorkspaceCommand(workspaceId, options) {
   var key = normalizeWorkspaceKey(workspaceId)
   if (key === null) return ""
+  var opts = options || {}
+  var optBlock = normalizeMonitorBlock(opts.block)
+  if (opts.perMonitor && opts.monitorName && key.indexOf("name:") !== 0
+    && optBlock !== null && workspaceBlockOf(key) === optBlock) {
+    var slot = workspaceSlotOf(key)
+    var monitor = normalizeMonitorName(opts.monitorName)
+    if (monitor !== null) {
+      return "hyprctl dispatch " +
+        shellQuote("o.workspaces.focus(" + slot + ", " + luaString(monitor) + ")")
+    }
+  }
   return "hyprctl dispatch " +
     shellQuote("hl.dsp.focus({ workspace = " + luaString(key) + " })")
 }
@@ -3844,6 +3975,16 @@ if (typeof module !== "undefined") {
     normalizeConfig: normalizeConfig,
     normalizeProfile: normalizeProfile,
     normalizeWorkspaceId: normalizeWorkspaceId,
+    MAX_WORKSPACE_ID: MAX_WORKSPACE_ID,
+    MONITOR_SLOTS: MONITOR_SLOTS,
+    MAX_MONITOR_BLOCK: MAX_MONITOR_BLOCK,
+    normalizeMonitorBlock: normalizeMonitorBlock,
+    parseMonitorBlocks: parseMonitorBlocks,
+    workspaceBlockOf: workspaceBlockOf,
+    workspaceSlotOf: workspaceSlotOf,
+    blockWorkspaceIds: blockWorkspaceIds,
+    mergeMonitorBlockOwners: mergeMonitorBlockOwners,
+    workspaceDisplayLabel: workspaceDisplayLabel,
     normalizeMonitorName: normalizeMonitorName,
     normalizeWorkspaceKey: normalizeWorkspaceKey,
     workspaceKey: normalizeWorkspaceKey,

@@ -17,9 +17,14 @@ Item {
 
   readonly property string home: Quickshell.env("HOME")
   readonly property string configDir: Quickshell.env("XDG_CONFIG_HOME") || (home + "/.config")
+  readonly property string stateHome: Quickshell.env("XDG_STATE_HOME") || (home + "/.local/state")
   readonly property string luaPath: configDir + "/hypr/omarchy-workspace-layout.lua"
   readonly property string hyprlandLuaPath: configDir + "/hypr/hyprland.lua"
   readonly property string documentPath: configDir + "/omarchy/workspace-layout.json"
+  readonly property string monitorBlocksPath: stateHome + "/omarchy/monitors/workspaces"
+
+  property var monitorBlocks: ({})
+  property bool monitorBlocksLoaded: false
 
   property bool loaderInstalled: false
   property bool loaderChecked: false
@@ -71,21 +76,22 @@ Item {
     var live = Model.workspaceSnapshot(workspaces)
     var renames = Model.workspaceRenames(previousWorkspaceNames, live.names)
     if (Model.uniqueWorkspaceNames(live.names)) previousWorkspaceNames = live.names
-    liveWorkspaceMonitors = live.monitors
+    liveWorkspaceMonitors = Model.mergeMonitorBlockOwners(live.monitors, monitorBlocks)
     liveWorkspaceLayouts = live.layouts
     workspacesReady = true
     if (Object.keys(renames).length > 0) workspacesRenamed(renames)
     workspacesRead(workspaces)
     if (!syncWanted) {
-      pendingSync = Model.generateLua(config, live.ids, live.monitors)
+      pendingSync = Model.generateLua(config, live.ids, live.monitors, monitorBlocks)
       pendingToken = sourceToken
     }
   }
 
   // Each full sync reads the real monitor map. QML's cache can lag behind a workspace swap.
+  // Wait for the initial monitor-blocks read so the first sync sees per-monitor ownership.
   function drive() {
-    if (!active || !config || swapInFlight || workspaceRead.running || syncProcess.running
-      || gatherProcess.running || previewProcess.running) return
+    if (!active || !config || !monitorBlocksLoaded || swapInFlight || workspaceRead.running
+      || syncProcess.running || gatherProcess.running || previewProcess.running) return
     if (syncWanted) {
       syncWanted = false
       workspaceRead.running = true
@@ -245,6 +251,29 @@ Item {
   }
 
   FileView {
+    id: monitorBlocksFile
+    path: root.monitorBlocksPath
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: {
+      root.monitorBlocks = Model.parseMonitorBlocks(text())
+      var first = !root.monitorBlocksLoaded
+      root.monitorBlocksLoaded = true
+      if (first) root.drive()
+      else if (root.active && root.config) eventSync.restart()
+    }
+    onLoadFailed: {
+      var hadBlocks = Object.keys(root.monitorBlocks).length > 0
+      root.monitorBlocks = ({})
+      var first = !root.monitorBlocksLoaded
+      root.monitorBlocksLoaded = true
+      if (first) root.drive()
+      else if (hadBlocks && root.active && root.config) eventSync.restart()
+    }
+  }
+
+  FileView {
     id: luaFile
     path: root.luaPath
     atomicWrites: true
@@ -292,8 +321,12 @@ Item {
         delete names[String(event.data).split(",")[0]]
         root.previousWorkspaceNames = names
       }
+      if (event.name === "changeworkspaceid" || event.name === "moveworkspacev2") {
+        if (typeof Hyprland.refreshMonitors === "function") Hyprland.refreshMonitors()
+        if (typeof Hyprland.refreshWorkspaces === "function") Hyprland.refreshWorkspaces()
+      }
       if (["configreloaded", "renameworkspace", "createworkspacev2", "destroyworkspacev2",
-        "moveworkspacev2", "monitoraddedv2", "monitorremoved"].indexOf(event.name) !== -1) {
+        "moveworkspacev2", "changeworkspaceid", "monitoraddedv2", "monitorremoved"].indexOf(event.name) !== -1) {
         eventSync.restart()
       }
     }
