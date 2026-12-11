@@ -423,8 +423,9 @@ test("workspace keys preserve named workspaces and reject special ones", () => {
   assert.equal(Model.workspaceLabel("name:browser"), "browser")
   assert.equal(Model.normalizeWorkspaceId(0), null)
   assert.equal(Model.normalizeWorkspaceId(-3), null)
-  assert.equal(Model.normalizeWorkspaceId(1000), null)
+  assert.equal(Model.normalizeWorkspaceId(Model.MAX_WORKSPACE_ID + 1), null)
   assert.equal(Model.normalizeWorkspaceId("4"), "4")
+  assert.equal(Model.normalizeWorkspaceId(121), "121")
 })
 
 test("an unknown active profile falls back to a real one", () => {
@@ -1289,7 +1290,7 @@ test("pinning an app is wired to a click and brings its open windows along", () 
 
 test("clicking a workspace goes there, because a layout is edited by watching it", () => {
   const qml = fs.readFileSync(path.join(__dirname, "..", "Panel.qml"), "utf8")
-  const click = /root\.selectWorkspace\(chip\.modelData\)[\s\S]{0,400}?if \(root\.bar\) root\.bar\.run\(Model\.focusWorkspaceCommand\(chip\.modelData\)\)/
+  const click = /root\.selectWorkspace\(chip\.modelData\)[\s\S]{0,400}?if \(root\.bar\) root\.bar\.run\(root\.focusCommandFor\(chip\.modelData\)\)/
   assert.match(qml, click)
 })
 
@@ -1548,7 +1549,7 @@ test("a marked workspace opens itself, and only what it is short of", () => {
 test("the workspaces that open at login are the profile's own", () => {
   // Written by hand, in whatever shape the hand felt like: numbers, named
   // selectors, duplicates, and ids no workspace can have.
-  const profile = Model.normalizeProfile({ name: "d", autostart: [9, "3", 3, 0, 200, "x"] }, [])
+  const profile = Model.normalizeProfile({ name: "d", autostart: [9, "3", 3, 0, Model.MAX_WORKSPACE_ID + 1, "x"] }, [])
   assert.deepEqual(profile.autostart, ["3", "9", "name:x"])
   assert.deepEqual(Model.normalizeProfile({ name: "d" }, []).autostart, [])
   assert.deepEqual(Model.normalizeProfile({ name: "d", autostart: "yes" }, []).autostart, [])
@@ -2668,7 +2669,7 @@ test("a swap that would change nothing is null", () => {
   assert.equal(Model.swappedWorkspaces(config, 2, 2), null)
   assert.equal(Model.swappedWorkspaces(config, 3, 4), null)
   assert.equal(Model.swappedWorkspaces(config, 0, 2), null)
-  assert.equal(Model.swappedWorkspaces(config, 2, 100), null)
+  assert.equal(Model.swappedWorkspaces(config, 2, Model.MAX_WORKSPACE_ID + 1), null)
   assert.equal(Model.swappedWorkspaces(config, "name:code", 2), null)
   assert.equal(Model.swappedWorkspaces(config, "two", 2), null)
   // Same layout on both sides and nothing else keyed to either: still nothing.
@@ -2825,7 +2826,7 @@ test("a workspace's menu offers a swap with each other numbered workspace in the
   // menu is on, and nothing while a swap is already underway.
   assert.match(qml, /if \(self === null \|\| sync\.swapping\) return \[\]/)
   assert.match(qml, /return workspaceRow\.filter\(/)
-  assert.match(qml, /out\.push\(\{ key: "swap:" \+ targets\[t\], label: "Swap with workspace " \+ targets\[t\] \}\)/)
+  assert.match(qml, /out\.push\(\{ key: "swap:" \+ targets\[t\], label: "Swap with workspace " \+ root\.displayWorkspaceLabel\(targets\[t\], false\) \}\)/)
   // The menu and the command line go through the same entry point.
   assert.match(qml, /else if \(key\.indexOf\("swap:"\) === 0\) swapWorkspaces\(workspace, key\.slice\(5\)\)/)
 })
@@ -2934,7 +2935,7 @@ function syncFixture() {
     pendingSync: "", currentSync: "", pendingGathers: [], pendingPreview: "",
     sourceToken: "", documentPath: "/config/workspace-layout.json", pendingToken: "", currentToken: "",
     swapping: false, swapInFlight: false, pendingSwap: "", swapFrom: "", swapTo: "", swapProfile: "",
-    workspacesReady: false, liveWorkspaceMonitors: {}, liveWorkspaceLayouts: {}, previousWorkspaceNames: null,
+    workspacesReady: false, liveWorkspaceMonitors: {}, liveWorkspaceLayouts: {}, monitorBlocks: {}, monitorBlocksLoaded: true, previousWorkspaceNames: null,
     workspacesRead() {}, workspacesRenamed() {}
   }
   state.root = state
@@ -3262,4 +3263,179 @@ test("an intermediate duplicate name cannot erase assignments during a name swap
   assert.equal(renamed, null)
   sync.acceptWorkspaces(JSON.stringify([{ id: -1337, name: "b" }, { id: -1338, name: "a" }]))
   assert.deepEqual(renamed, { "name:a": "name:b", "name:b": "name:a" })
+})
+
+test("per-monitor workspace blocks parse, label, focus, and generate rules for high workspace ids", () => {
+  const blocks = Model.parseMonitorBlocks([
+    "0\t\tMonitor A",
+    "12\tDP-2\tMonitor B",
+    "bad\tDP-3\tInvalid"
+  ].join("\n"))
+  assert.deepEqual(blocks, { "DP-2": 12 })
+  assert.equal(Model.workspaceBlockOf(121), 12)
+  assert.equal(Model.workspaceSlotOf(121), 1)
+  assert.equal(Model.workspaceSlotOf(130), 10)
+  assert.deepEqual(Model.blockWorkspaceIds(12), [
+    "121", "122", "123", "124", "125", "126", "127", "128", "129", "130"
+  ])
+
+  assert.equal(Model.workspaceDisplayLabel("121", { perMonitor: true }), "1")
+  assert.equal(Model.workspaceDisplayLabel("130", { perMonitor: true }), "10")
+  assert.equal(Model.workspaceDisplayLabel("130", { perMonitor: true, compact: true }), "0")
+  assert.equal(Model.workspaceDisplayLabel("121", { perMonitor: false }), "121")
+  assert.equal(Model.workspaceDisplayLabel("name:code", { perMonitor: true }), "code")
+
+  assert.equal(Model.freeWorkspace(["121", "123", "124"], { block: 12 }), "122")
+  assert.equal(Model.freeWorkspace(Model.blockWorkspaceIds(12), { block: 12 }), null)
+
+  assert.equal(
+    Model.focusWorkspaceCommand("122", { perMonitor: true, monitorName: "DP-2", block: 12 }),
+    "hyprctl dispatch 'o.workspaces.focus(2, \"DP-2\")'"
+  )
+  assert.equal(
+    Model.focusWorkspaceCommand("23", { perMonitor: true, monitorName: "DP-2", block: 12 }),
+    "hyprctl dispatch 'hl.dsp.focus({ workspace = \"23\" })'"
+  )
+
+  const config = Model.normalizeConfig({
+    profiles: [{
+      name: "default",
+      fallback: "dwindle",
+      assignments: { 121: "focus" },
+      monitors: { "DP-2": "wide-centre" }
+    }]
+  })
+  const lua = Model.generateLua(config, ["121", "123"], { 121: "DP-2", 123: "DP-2" }, blocks)
+  assert.match(lua, /W\.set_workspace\("121", "lua:omarchy-wsl-focus"\)/)
+  assert.match(lua, /W\.set_workspace\("122", "lua:omarchy-wsl-wide-centre"\)/)
+  assert.match(lua, /W\.set_workspace\("123", "lua:omarchy-wsl-wide-centre"\)/)
+  assert.match(lua, /W\.set_workspace\("130", "lua:omarchy-wsl-wide-centre"\)/)
+
+  assert.deepEqual(
+    Model.parseOmarchyToggleFiles('o.workspace_mode({ workspace = "121", mode = "scrolling" })'),
+    [{ workspace: "121", layout: "scrolling" }]
+  )
+})
+
+test("per-monitor block parsing and validation reject empty, negative, non-integer, and overflowing blocks", () => {
+  assert.equal(Model.normalizeMonitorBlock(0), 0)
+  assert.equal(Model.normalizeMonitorBlock("12"), 12)
+  assert.equal(Model.normalizeMonitorBlock(Model.MAX_MONITOR_BLOCK), Model.MAX_MONITOR_BLOCK)
+  for (const bad of [null, undefined, true, false, "", "   ", "bad", -1, 1.5, NaN, Model.MAX_MONITOR_BLOCK + 1]) {
+    assert.equal(Model.normalizeMonitorBlock(bad), null)
+    assert.deepEqual(Model.blockWorkspaceIds(bad), [])
+  }
+
+  const parsed = Model.parseMonitorBlocks([
+    "\tDP-1\tEmpty block field",
+    "   \tDP-2\tWhitespace block field",
+    "-1\tDP-3\tNegative block",
+    "1.5\tDP-4\tFloat block",
+    (Model.MAX_MONITOR_BLOCK + 1) + "\tDP-5\tOverflow block",
+    "0\t\tUnplugged monitor",
+    "2\tDP-6\tValid monitor"
+  ].join("\n"))
+  assert.deepEqual(parsed, { "DP-6": 2 })
+
+  // All-unplugged state file yields empty map -> falls back to 1..10.
+  assert.deepEqual(Model.parseMonitorBlocks("0\t\tMonitor A\n1\t\tMonitor B\n"), {})
+  const fallbackIds = Model.managedWorkspaceIds(Model.defaultConfig(), [], { "": "bad", "DP-1": "bad" })
+  assert.deepEqual(fallbackIds, ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"])
+
+  // freeWorkspace ignores invalid/overflowing block options instead of producing invalid IDs.
+  assert.equal(Model.freeWorkspace(["1"], { block: Model.MAX_MONITOR_BLOCK + 1 }), "2")
+  assert.equal(Model.freeWorkspace(["1"], { block: "" }), "2")
+})
+
+test("guest workspaces disambiguate labels, keep live monitor precedence, and handle focus safely", () => {
+  // Own slot vs guest from another monitor's block.
+  assert.equal(Model.workspaceDisplayLabel("3", { perMonitor: true, ownBlock: 0 }), "3")
+  assert.equal(Model.workspaceDisplayLabel("10", { perMonitor: true, ownBlock: 0, compact: true }), "0")
+  assert.equal(Model.workspaceDisplayLabel("13", { perMonitor: true, ownBlock: 0 }), "3 (#13)")
+  assert.equal(Model.workspaceDisplayLabel("13", { perMonitor: true, ownBlock: 0, compact: true }), "#13")
+  assert.equal(Model.workspaceDisplayLabel("3", { perMonitor: true, ownBlock: 12 }), "3 (#3)")
+  assert.equal(Model.workspaceDisplayLabel("3", { perMonitor: true, ownBlock: 12, compact: true }), "#3")
+  assert.equal(Model.workspaceDisplayLabel("name:code", { perMonitor: true, ownBlock: 12, compact: true }), "code")
+
+  // Live monitor overrides block owner (guest workspace moved to another monitor), while empty slots inherit block owner.
+  const merged = Model.mergeMonitorBlockOwners(
+    { "13": "eDP-1", "121": "DP-2" },
+    { "eDP-1": 0, "DP-2": 12, "BAD": "nope" }
+  )
+  assert.equal(merged["1"], "eDP-1")
+  assert.equal(merged["13"], "eDP-1")
+  assert.equal(merged["122"], "DP-2")
+  assert.equal(merged["11"], undefined)
+
+  // focusWorkspaceCommand handles empty/invalid block, named workspaces, and shell/Lua escaping.
+  assert.equal(
+    Model.focusWorkspaceCommand("1", { perMonitor: true, monitorName: "DP-1", block: "" }),
+    "hyprctl dispatch 'hl.dsp.focus({ workspace = \"1\" })'"
+  )
+  assert.equal(
+    Model.focusWorkspaceCommand("name:code", { perMonitor: true, monitorName: "DP-2", block: 12 }),
+    "hyprctl dispatch 'hl.dsp.focus({ workspace = \"name:code\" })'"
+  )
+  assert.equal(
+    Model.focusWorkspaceCommand("121", { perMonitor: true, monitorName: "DP-2'\"test", block: 12 }),
+    "hyprctl dispatch 'o.workspaces.focus(1, \"DP-2'\\''\\\"test\")'"
+  )
+})
+
+test("HyprlandSync waits for monitorBlocksLoaded, applies block owners, and Super+L / swap work on high IDs", () => {
+  const sync = syncFixture()
+  sync.monitorBlocksLoaded = false
+  sync.monitorBlocks = { "DP-2": 12 }
+  sync.config = Model.normalizeConfig({
+    profiles: [{ name: "default", fallback: "dwindle", monitors: { "DP-2": "wide-centre" } }]
+  })
+  sync.sync()
+  // Blocked until monitorBlocksFile finishes its initial read.
+  assert.equal(sync.workspaceRead.running, false)
+  sync.monitorBlocksLoaded = true
+  sync.drive()
+  assert.equal(sync.workspaceRead.running, true)
+  sync.workspaceRead.running = false
+  sync.acceptWorkspaces(JSON.stringify([{ id: 121, name: "121", monitor: "DP-2" }]))
+  assert.equal(sync.liveWorkspaceMonitors["121"], "DP-2")
+  assert.equal(sync.liveWorkspaceMonitors["122"], "DP-2")
+  assert.match(sync.pendingSync, /W\.set_workspace\("122", "lua:omarchy-wsl-wide-centre"\)/)
+
+  // stateJson includes all workspaces in connected monitor blocks alongside named workspaces.
+  const state = Model.stateJson(sync.config, { "121": "DP-2" }, ["121", "name:code"], { "DP-2": 12 })
+  const wsIds = state.workspaces.map(w => w.workspace)
+  assert.equal(wsIds.includes(121), true)
+  assert.equal(wsIds.includes(130), true)
+  assert.equal(wsIds.includes("name:code"), true)
+  assert.equal(state.workspaces.find(w => w.workspace === 122).monitor, "DP-2")
+
+  // Super+L toggle ignores floating mode and follows scrolling on high workspace IDs.
+  assert.deepEqual(
+    Model.parseOmarchyToggleFiles([
+      'o.workspace_mode({ workspace = "121", mode = "floating" })',
+      'o.workspace_mode({ workspace = "122", mode = "scrolling" })'
+    ].join("\n")),
+    [{ workspace: "122", layout: "scrolling" }]
+  )
+  const followed = Model.followOmarchyToggles(sync.config, [
+    { workspace: "122", layout: "scrolling", onlyBuiltins: true }
+  ], { workspaceMonitors: sync.liveWorkspaceMonitors })
+  // Workspace 122 inherits DP-2's custom monitor default, so startup onlyBuiltins does not clobber it.
+  assert.equal(followed, null)
+
+  // Swapping works cleanly on high workspace IDs (121 <-> 122).
+  const swapCfg = Model.normalizeConfig({
+    profiles: [{
+      name: "default",
+      fallback: "dwindle",
+      assignments: { 121: "focus", 122: "wide-centre" },
+      pins: { foot: { workspace: "121", slots: [1] } }
+    }]
+  })
+  const swapped = Model.swappedWorkspaces(swapCfg, 121, 122)
+  assert.equal(swapped.profiles[0].assignments["121"], "wide-centre")
+  assert.equal(swapped.profiles[0].assignments["122"], "focus")
+  assert.equal(swapped.profiles[0].pins.foot.workspace, "122")
+  assert.match(Model.swapWorkspacesLua(121, 122), /hl\.get_workspace\(121\)/)
+  assert.match(Model.swapWorkspacesLua(121, 122), /hl\.get_workspace\(122\)/)
 })

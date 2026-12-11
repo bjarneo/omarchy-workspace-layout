@@ -23,6 +23,9 @@ Item {
   property var workspaces: []
   // The number the "new workspace" card goes to. Empty hides the card.
   property string freeWorkspace: ""
+  property string freeWorkspaceLabel: ""
+  // Base workspace offset for digit shortcuts under Omarchy per-monitor workspaces.
+  property int blockBase: 0
 
   signal closeRequested()
   signal workspaceActivated(string workspace)
@@ -191,7 +194,7 @@ Item {
             // The same numbers as Super+1 to Super+0, with 0 for workspace 10,
             // whether or not anything is open there.
             var n = event.key === Qt.Key_0 ? 10 : event.key - Qt.Key_0
-            root.workspaceActivated(String(n))
+            root.workspaceActivated(String(root.blockBase + n))
           } else {
             return
           }
@@ -301,7 +304,7 @@ Item {
                 width: parent.width
                 textFormat: Text.PlainText
                 text: tile.isNew
-                  ? root.freeWorkspace + " · New workspace"
+                  ? (root.freeWorkspaceLabel !== "" ? root.freeWorkspaceLabel : root.freeWorkspace) + " · New workspace"
                   : tile.modelData.label + " · " + tile.modelData.layoutName
                 elide: Text.ElideRight
                 color: tile.selected ? Commons.Color.menu.selectedText : Commons.Color.menu.text
