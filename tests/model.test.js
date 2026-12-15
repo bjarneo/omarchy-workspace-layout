@@ -3097,6 +3097,27 @@ test("a named workspace release restores its previous layout without replacing a
   assert.equal(output.trim(), "ok")
 })
 
+test("a named workspace Hyprland reports without an id still gets its layout", { skip: !luaAvailable }, () => {
+  // Hyprland 0.57.2 can return a named workspace with no id; it must not be used as a table key.
+  const claimed = Model.defaultConfig()
+  claimed.profiles[0].assignments["name:code"] = "focus"
+  const unclaimed = Model.defaultConfig()
+  const output = runLua([
+    lua_prelude(),
+    "WORKSPACE = { tiled_layout = 'master' }",
+    "hl.get_workspace = function(name) return name == 'name:code' and WORKSPACE or nil end",
+    "hl.workspace_rule = function(spec)",
+    "  if spec.workspace == 'name:code' then WORKSPACE.tiled_layout = spec.layout end",
+    "  return { set_enabled = function() end }",
+    "end",
+    Model.evalPayload(Model.generateLua(claimed, ["name:code"])),
+    "assert(WORKSPACE.tiled_layout == 'lua:omarchy-wsl-focus')",
+    Model.evalPayload(Model.generateLua(unclaimed, ["name:code"])),
+    "assert(WORKSPACE.tiled_layout == 'master'); print('ok')"
+  ].join("\n"))
+  assert.equal(output.trim(), "ok")
+})
+
 test("workspace name swaps move assignments, pins and login marks across all profiles", () => {
   const config = Model.normalizeConfig({ profiles: [
     { name: "default", assignments: { "name:code": "focus", "name:chat": "master" },
