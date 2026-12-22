@@ -1,54 +1,51 @@
 # Command line
 
-Every panel action has a command behind it. The panel answers on the shell's
-IPC bus whether or not it is on screen, so these work from a script, a
-keybinding, or a terminal:
+Each action of the panel has a command. The panel does not have to be open, so
+the commands work in a script, for a key or in a terminal:
 
 ```bash
 omarchy-shell workspace-layout <command> [arguments]
 ```
 
-Nothing reads the panel's own selection — each command takes what it acts on —
-so a script behaves the same whether the panel is open, closed, or has never
-been opened.
+No command depends on what the panel shows. Each one takes the workspace, the
+app or the layout that it works on.
 
-**Arguments are not optional.** The shell checks the count before the command
-runs, so `pin` always takes three; pass `""` when an app should land anywhere
-rather than in a particular place.
+**Give each argument.** The shell counts the arguments before the command runs.
+So `pin` always needs 3 of them. Use `""` when an app can go in any place.
 
-Workspace arguments accept a number such as `9` or a named selector such as
-`name:code`. Quote selectors that contain spaces. Special workspaces are excluded.
-When Omarchy's per-monitor workspace blocks are active
-(`~/.local/state/omarchy/monitors/workspaces`), CLI commands take the underlying
-Hyprland workspace id (e.g. `11` for slot 1 on block 1, or `121` on block 12), listed by
-`workspace-layout status` and `workspace-layout json`.
+A workspace is a number such as `9`, or a name such as `name:code`. Use the name
+that the bar shows, and quotes for a name with a space. Special workspaces do not
+work here. When Omarchy gives
+each monitor its own 10 workspaces, use the number that Hyprland has. Workspace 1
+on the second monitor is `11`, for example. `status` and `json` show the numbers.
 
 ```bash
 omarchy-shell workspace-layout workspace name:code
 omarchy-shell workspace-layout set name:code golden
 ```
 
-## Reading
+## Read
 
 ### `status`
 
-One line per workspace worth mentioning — one the plugin is tiling, one with
-apps pinned to it, or the one you are looking at, which is marked `*`.
+Prints one line for each workspace that has a layout or an app from this plugin.
+The workspace in view is in the list too, with a `*`.
 
 ```
 $ omarchy-shell workspace-layout status
-* workspace 2 · Hyprland dwindle · from profile default · profile default
+* workspace 2 · Omarchy layout · from Omarchy · profile default
   workspace 9 · Even (50 / 50×2) · from workspace · profile default · apps Foot@1,2,3
-  workspace 10 · Main right (44 / 56) · from workspace · profile default · apps Discord signal
+  workspace 10 · Main right (40 / 60) · from profile default · profile default · apps Signal
 ```
 
-`from` says *why* a workspace tiles the way it does: its own choice, the
-monitor's default, or the profile falling back. A workspace marked `at login`
-in the panel says `opens at login` at the end of its line.
+`from` says who gave the layout: the workspace itself, the monitor, the default
+of the profile, or Omarchy. `Foot@1,2,3` is an app with its places. `caught`
+shows an app that the layout keeps a place for. `opens at login` shows that the
+workspace opens its apps at login.
 
 ### `workspace <n>`
 
-The same line for one workspace, whether or not it is worth mentioning.
+Prints the same line for one workspace.
 
 ```
 $ omarchy-shell workspace-layout workspace 9
@@ -57,30 +54,26 @@ workspace 9 · Even (50 / 50×2) · from workspace · profile default · apps Fo
 
 ### `json`
 
-The whole picture, including how each workspace resolves right now — which the
-config file cannot tell you, because it depends on which monitor a workspace is
-on at the time.
-
-The `workspace` field remains a number for numeric workspaces. Named workspaces
-use a `name:<workspace>` string.
+Prints everything as JSON, with the layout that each workspace has now. The
+config file does not say that, because a monitor can have a default of its own.
 
 ```bash
-omarchy-shell workspace-layout json | jq '.workspaces[] | select(.builtin == false)'
+omarchy-shell workspace-layout json | jq '.workspaces[] | select(.managed)'
 ```
 
 ```jsonc
 {
   "profile": "default",
-  "profiles": ["default", "focus"],
-  "fallback": "dwindle",
+  "profiles": ["default", "work"],
+  "fallback": "hyprland",
   "monitors": { "DP-2": "wide-centre" },
   "workspaces": [
-    { "workspace": 9, "monitor": "eDP-1", "layout": "even",
-      "name": "Even", "builtin": false, "places": 3, "autostart": true }
+    { "workspace": 9, "monitor": "eDP-1", "layout": "even", "name": "Even",
+      "managed": true, "builtin": false, "places": 3, "autostart": true }
   ],
   "layouts": [
     { "id": "even", "name": "Even", "kind": "ratio", "orientation": "columns",
-      "weights": [50, 50], "cells": [[100], [50, 50]], "places": 3,
+      "weights": [50, 50], "cells": [[100], [50, 50]], "numbers": [1, 2, 3], "places": 3,
       "catches": [{ "match": "kitty", "slots": [2], "name": "Kitty" }] }
   ],
   "pins": [
@@ -89,121 +82,121 @@ omarchy-shell workspace-layout json | jq '.workspaces[] | select(.builtin == fal
 }
 ```
 
-### `profiles` · `layouts`
+`workspace` is a number for a numbered workspace and text such as `"name:code"`
+for a named one. `slots` are the numbers of the places.
+
+### `profiles` and `layouts`
 
 ```
 $ omarchy-shell workspace-layout profiles
 * default
-  focus
+  work
 
 $ omarchy-shell workspace-layout layouts
+hyprland	Omarchy	Omarchy decides
 dwindle	Dwindle	Hyprland
 even	Even	50 / 50×2
 focus	Focus	25 / 50 / 25
 ```
 
-`layouts` prints id, name and shape, tab separated. A `×2` means that slot is
-split across the grain and holds two windows.
+`layouts` prints the id, the name and the sizes, with a tab between them. `×2`
+means that a column holds 2 windows.
 
-## Changing
+## Change
 
 ### `apply <profile>`
 
-Switch profile. Every workspace re-tiles at once.
+Switches the profile. Each workspace gets its layout from the new profile.
 
 ```
-$ omarchy-shell workspace-layout apply focus
-profile focus
+$ omarchy-shell workspace-layout apply work
+profile work
 ```
 
 ### `set <workspace> <layout>`
 
-Give one workspace a layout, by id. `dwindle`, `master` and `scrolling` hand it
-to Hyprland's own tiling.
+Gives a layout to one workspace. Use the id from `layouts`.
 
 ```
 $ omarchy-shell workspace-layout set 3 wide-centre
 workspace 3 uses wide-centre
 ```
 
+`dwindle`, `master`, `scrolling` and `monocle` are the layouts of Hyprland.
+`hyprland` leaves the workspace to Omarchy.
+
 ### `reset <workspace>`
 
-Hand one workspace back to Hyprland, apps and all — the layout goes, and so do
-the pins aimed at it and its `at login` mark. The rest of the profile is
-untouched.
+Gives one workspace back to Omarchy. Its layout, its apps and its login mark go.
+The other workspaces keep theirs.
 
 ```
 $ omarchy-shell workspace-layout reset 3
-workspace 3 handed back to Hyprland
+workspace 3 handed back to Omarchy
 ```
 
-A named workspace returns to its previous Hyprland layout. The `hyprland`
-assignment prevents a monitor or global default from claiming it again.
+The workspace gets the layout that it had before, also when it has a name.
 
 ### `swap <a> <b>`
 
-Two workspaces trade numbers. Windows and tiling go with their workspace, and
-so does what the profile keeps by number: the layout each was given, the apps
-pinned there, and its `at login` mark. A workspace that does not exist yet is
-fine — the one that does takes its number.
+Two workspaces trade numbers. The windows, the layout, the apps and the login
+mark go along. One of the two can be a workspace that does not exist yet.
 
 ```
 $ omarchy-shell workspace-layout swap 2 7
 swapping workspace 2 and workspace 7
 ```
 
-Numbered workspaces only, on Hyprland 0.56 or newer. Swapping the
-same two again puts everything back. The reply comes when Hyprland has been
-asked; a swap it refuses is logged by the shell and changes nothing on disk.
-Omarchy's own Super+L files for the two numbers are removed, since they would
-put the old layouts back; the next press recreates them.
+The same command again puts everything back. It needs Hyprland 0.56 or newer and
+two numbers, not names. The answer comes before Hyprland is ready. When Hyprland
+refuses the swap, the shell writes that to its log, and your config file does not
+change. The Super+L files of Omarchy for the two numbers go away, because they
+name the old layouts.
 
-The sync reads the new monitor map before it applies the swapped document.
-Unchanged Super+L files for other workspaces do not override their layouts.
+### `pin <app> <workspace> <places>`
 
-### `pin <app> <workspace> <slots>`
-
-Send an app to a workspace, optionally into particular places. `<app>` is a
-window class; `hyprctl clients | grep class` names anything you cannot guess.
-Slots are the numbers the canvas draws, and an app may hold several.
+Opens an app on a workspace, and in the places that you name. `<app>` is the
+class of the window. `hyprctl clients | grep class` prints the classes.
 
 ```
 $ omarchy-shell workspace-layout pin ghostty 3 "1,3"
-ghostty opens on workspace 3 in slot 1,3
+ghostty opens on workspace 3 in place 1, 3
 
 $ omarchy-shell workspace-layout pin signal 9 ""
 signal opens on workspace 9
 ```
 
-Windows the app already has are collected onto the workspace as the pin is
-made; after that they are yours to move.
+The open windows of the app move to the workspace one time. After that, a window
+that you move stays where you put it.
 
-### `pincommand <app> <workspace> <slots> <command>`
+To match more than one class, use a regular expression that starts with `^`, such
+as `"^(firefox|chromium)$"`.
 
-Save a launch command with a pin. The command must create the window class named
-by `<app>`. Quote the command as one argument.
+### `pincommand <app> <workspace> <places> <command>`
+
+Does the same, and saves the command that opens the app. The command has to open
+a window with the class `<app>`. Put the command in quotes.
 
 ```sh
 omarchy-shell workspace-layout pincommand chromium-work 2 1 \
   'chromium --user-data-dir="$HOME/.local/share/chromium-work" --class=chromium-work'
 ```
 
-Use separate classes and user-data directories for separate browser instances.
-Commands support up to 4096 characters. The app editor also supports a display name.
+The shell runs this command as you wrote it. It can have 4096 characters. An
+empty command, `""`, means that the launcher of the installed app opens it.
 
 ### `group <app> <workspace> <count>`
 
-Restore a same-class tab group in the pin's first slot. The count supports 1 to
-32 windows. Zero disables restoration and separates the app's same-class groups.
-Mixed-class groups stay intact.
+Opens an app as one tab group in its first place. The count is 1 to 32 windows.
+`0` ends that and takes the group apart. A group with other apps in it stays as
+it is.
 
 ```sh
 omarchy-shell workspace-layout group chromium-work 2 4
 omarchy-shell workspace-layout group chromium-work 2 0
 ```
 
-This command creates the pin if it does not exist. Group restoration requires
-Hyprland 0.56 or newer.
+It needs Hyprland 0.56 or newer.
 
 ### `unpin <app>`
 
@@ -212,36 +205,28 @@ $ omarchy-shell workspace-layout unpin ghostty
 ghostty released
 ```
 
-### `catchapp <layout> <app> <slots>`
+### `catchapp <layout> <app> <places>`
 
-Keep a place for an app in a *layout*, on every workspace running it. Unlike a
-pin, nothing is moved: the window opens where it was going to open, and takes
-the place the shape was holding. That is the difference — a pin answers which
-workspace an app belongs to, a catch answers which place.
-
-Because it belongs to the layout, it travels: give that layout to another
-workspace and the app's place comes with it.
+Keeps a place for an app in a layout, on each workspace that uses the layout. The
+app opens where you are and takes that place. `pin` says on which workspace an
+app opens, and `catchapp` says in which place.
 
 ```
 $ omarchy-shell workspace-layout catchapp custom-3f9a kitty 2
-Custom keeps slot 2 for kitty
+Custom keeps place 2 for kitty
 
 $ omarchy-shell workspace-layout catchapp custom-3f9a kitty ""
 Custom no longer keeps a place for kitty
 ```
 
-A pin wins where both apply, since it names the workspace and the catch only
-names the shape. Hyprland's own layouts cannot catch anything — a place number
-means nothing to `dwindle`.
+When both exist for an app, `pin` wins on its workspace. The layouts of Hyprland
+have no places, so they cannot keep one.
 
 ### `capture <workspace>`
 
-Read the workspace back into a layout: the shape its windows are already in
-becomes a new layout assigned to it, and every app is pinned to the place it
-was in. Two windows of the same app become two places on one pin.
-
-A same-class tab group becomes one place with a `group` count on its pin.
-The canvas also counts each tab group once.
+Makes a layout from the windows on a workspace and gives it to that workspace.
+The windows stay where they are, and each app keeps its place. A tab group of one
+app counts as one place.
 
 ```
 $ omarchy-shell workspace-layout capture 9
@@ -250,33 +235,33 @@ captured workspace 9
 
 ### `launch <workspace>`
 
-Open what the workspace is short of: for every app pinned there, one window per
-place it was given, minus the windows it already has. Apps with no launcher and
-no remembered command are skipped — there is nothing to run. The active
-profile's `followLaunch` setting applies here too: with it enabled, the command
-switches to the destination workspace; otherwise it opens there silently.
-
-A `Terminal=true` app (`nvim`, `btop`, a TUI player) is opened in your terminal
-under a window class of the plugin's own, so the pin can place it; the class and
-the command are then remembered on the pin. The first launch teaches it, and the
-ones after put the app straight in its place.
+Opens each app of the workspace that has no window there yet. An app with 3
+places gets 3 windows.
 
 ```
 $ omarchy-shell workspace-layout launch 9
 start requested for workspace 9
 ```
 
-The command reads fresh window counts before it launches apps. A group pin uses
-its member count instead of its slot count. Floating dialogs do not satisfy it.
-The reply acknowledges the request before the apps open.
+The answer comes before the apps open. An app without a launcher and without a
+command does not open. The plugin also does not run a command that an older
+version saved without a review. It prints that command, so that you can look at
+it:
 
-With `followLaunch` enabled, the request switches workspaces once. Later windows
-open silently. Login launches always stay silent.
+```
+$ omarchy-shell workspace-layout launch 9
+start requested for workspace 9
+review the launch command of chromium: chromium https://example.com
+```
 
-This is exactly what the panel's `at login → open these` does for you a few
-seconds into a session. Driving it from Hyprland instead means waiting for the
-shell to come up first — the command answers on its bus — so the panel's own
-setting is the easier of the two:
+Open the panel and click `Review` beside the app, or save the command again with
+`pincommand`.
+
+The apps open in the background. When the switch `Go to the workspace when I open
+them` is on in the panel, the command goes to the workspace one time.
+
+The panel can do this at each login. If you want to do it from Hyprland, wait
+until the shell runs:
 
 ```lua
 -- ~/.config/hypr/autostart.lua
@@ -286,19 +271,18 @@ o.exec_on_start("sleep 5; omarchy-shell workspace-layout launch 1")
 ## The panel
 
 ```bash
-omarchy-shell workspace-layout toggle   # or open / close / show / hide
+omarchy-shell workspace-layout toggle   # or open, close, show, hide
 ```
 
-`close` and `hide` also close the overview.
-
-Bind it in `~/.config/hypr/bindings.lua`:
+`close` and `hide` close the overview too. Add a key for the panel in
+`~/.config/hypr/bindings.lua`:
 
 ```lua
 o.bind("SUPER + ALT + W", "Workspace layout", "omarchy-shell workspace-layout toggle")
 ```
 
-Stock Omarchy binds `SUPER + ALT + L` to "Cycle workspace layout back". The
-examples on this page use keys that stock Omarchy leaves free.
+Omarchy uses `SUPER + ALT + L` for "Cycle workspace layout back". It does not use
+the keys on this page.
 
 ## The overview
 
@@ -306,34 +290,29 @@ examples on this page use keys that stock Omarchy leaves free.
 omarchy-shell workspace-layout overview
 ```
 
-The overview shows every workspace that has a window on it, plus the workspace
-in view. Each card shows the layout of its workspace, the layout name, and the
-apps open there. The command toggles, so one key opens and closes it. The
-overview opens on the focused monitor.
+The overview shows each workspace that has a window, and the workspace in view.
+Each card shows the layout, its name and the open apps. The same command closes
+it.
 
-The overview needs Omarchy 4.5 or later. On an older Omarchy, the command
-prints `Cannot load the overview. It needs Omarchy 4.5 or later.` and the
-panel works as before.
+It needs Omarchy 4.5 or newer. An older Omarchy prints `Cannot load the overview.
+It needs Omarchy 4.5 or later.`, and the panel works as before.
 
 | Input | Result |
 | --- | --- |
 | Click a card, or select it and press `Enter` or `Space` | Go to that workspace |
-| Arrow keys, `Tab`, `Home`, `End` | Move the selection |
-| `1` to `9`, `0` | Go to workspace 1 to 9, or 10 for `0` |
-| The last card, "New workspace" | Go to the lowest free number and open the panel there |
-| `Esc`, or a click outside the card | Close the overview |
-
-The "New workspace" card changes no layout. The panel opens on the new
-workspace, and you pick its layout there.
+| Arrow keys, `Tab`, `Home`, `End` | Move to another card |
+| `1` to `9`, `0` | Go to workspace 1 to 9, or to 10 |
+| The last card, `New workspace` | Go to the lowest free number and open the panel |
+| `Esc`, or a click beside the cards | Close the overview |
 
 ```lua
 o.bind("SUPER + ALT + O", "Workspace overview", "omarchy-shell workspace-layout overview")
 ```
 
-### Use a prefix key
+## A key for each layout
 
-To select layouts with a prefix key, use a Hyprland submap in `~/.config/hypr/bindings.lua`.
-This example uses `SUPER + ALT + P`, followed by `D`, `G`, or `S`.
+This example for `~/.config/hypr/bindings.lua` uses a submap of Hyprland. Press
+`SUPER + ALT + P`, and then `D`, `G` or `S`.
 
 ```lua
 local function choose_layout(layout)
@@ -354,11 +333,10 @@ hl.define_submap("workspace-layout", function()
 end)
 ```
 
-## Scripting a desk
+## A script for your desk
 
 ```bash
 #!/bin/bash
-# Set up the machine the way Monday morning wants it.
 wsl() { omarchy-shell workspace-layout "$@"; }
 
 wsl apply work

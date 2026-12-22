@@ -12,26 +12,39 @@ documentation — read it yourself, or point a tool at it explicitly.
 | File | Role |
 | --- | --- |
 | `Model.js` | All logic: geometry, config document, Lua generation. No QML — `node --test` runs it directly. |
-| `LayoutCanvas.qml` | The drag-to-resize editor. |
-| `LayoutThumb.qml` | Non-interactive miniature, used by the bar icon and the chips. |
+| `Shared.js` | What the copies of the plugin in one shell process share, and which copy leads. |
 | `ConfigStore.qml` | The JSON document on disk, normalized on every read. |
-| `HyprlandSync.qml` | Read live workspaces, apply the latest config, then run queued app actions and workspace swaps. Preview has a separate queue. |
-| `AppPinEditor.qml` | Edit a pin's class, command, name, slots, and tab-group count. |
-| `Panel.qml` | The UI. Owns its own store and sync — see below. |
+| `HyprlandSync.qml` | Everything the plugin asks of Hyprland: syncs, app actions, swaps and the preview of a drag. |
+| `OmarchyToggleFollow.qml` | Notices `Super + L`, so that the plugin lets go of the workspace. |
+| `BarWidget.qml` | The icon in the bar. It loads `Panel.qml` at once. |
+| `Panel.qml` | The state of the panel, each edit, and the command line. Owns a store and a sync. |
+| `WorkspaceStrip.qml`, `LayoutLibrary.qml`, `LayoutTile.qml` | The two grids of pictures at the top. |
+| `LayoutTitle.qml`, `ShapeControls.qml`, `Segments.qml`, `SwitchRow.qml` | The name of the layout, its settings, and the two controls they use. |
+| `LayoutCanvas.qml` | The editor that you drag in. |
+| `LayoutThumb.qml` | A small picture of a layout, also for the bar icon. |
+| `AppsSection.qml`, `AppPinEditor.qml` | The apps of a workspace or a place, and the form for one app. |
+| `PanelMenu.qml` | The one menu for a place, a workspace and the profiles. |
 | `Overview.qml` | Fullscreen overlay with one card per workspace in use. `Panel.qml` owns it and feeds it `overviewRow`. |
-| `Service.qml` | Optional background sync for a bar-less install. |
+| `Service.qml` | Keeps the layouts applied without the panel. |
 | `docs/development.md` | This file: how the pieces fit and what will bite you. |
 
-## Two things that will bite you
+**One cursor for the whole panel.** A section that the keyboard can reach has a
+list `zones` of `{ key, count, columns }`, a function `itemAt(zone, index)` and a
+function `activate(zone, index)`. `Panel.qml` puts the zones one after the other,
+and `Model.movedCursor` finds the next stop. A new control needs a place in the
+`zones` of its section, or the arrow keys pass over it. Put a `CursorRing` in it
+too, because the cursor style of a theme can be too weak to see.
 
-**Three separate decisions, easy to conflate.** `fill` is *which slot* a window
-goes to (widest first). `underfill` is *what happens to the slots* when there
-are fewer windows than slots — `rescale` grows them, `hold` freezes them and
-leaves gaps. `overflow` is where windows past the last slot go. `underfill`
-defaults from the shape via `defaultUnderfill`: a layout whose widest slots are
-all interior holds, everything else rescales. Deriving it rather than storing it
-means a config written before the setting existed behaves correctly with no
-migration.
+## What will bite you
+
+**Three separate decisions, easy to conflate.** `numbers` is *which place* a
+window goes to. Without it, `fill` counts from the widest slot. `underfill` is
+*what happens to the slots* when there are fewer windows than slots — `rescale`
+grows them, `hold` freezes them and leaves gaps. `overflow` is where windows past
+the last slot go. `underfill` defaults from the shape via `defaultUnderfill`: a
+layout whose widest slots are all interior holds, everything else rescales.
+Deriving it rather than storing it means a config written before the setting
+existed behaves correctly with no migration.
 
 **A Repeater fed a JavaScript array rebuilds every delegate when that array is
 replaced.** A drag replaces `rects` and `dividers` on every frame, which
@@ -40,21 +53,21 @@ the drag died. Every Repeater whose model changes during a drag takes a *count*
 as its model and reads its own item out of the array by index. Watch for this
 in anything new that binds a list to `config`.
 
-**Slot numbers are fill order, and a pin's slot is the same number.** The canvas
-labels each tile with its index in `slotRects()`, which is fill order, not
-position — in a `25/50/25` the centre is 1. A pin's `slot` is an index into that
-same list, so the number the user clicks in the canvas and the number the Lua
-uses are the same thing, and neither side has to map between position and order.
-Editing the *shape* is the exception: splitting or removing the slot behind a
-tile means editing `weights` by position, which is what `rectSlotPositions`
-maps back to.
+**The number of a place is part of the layout.** The first window takes place 1,
+and a pin, a catch and the canvas use the same number. `numbers` lists the number
+of each place in reading order: slot by slot, part by part, piece by piece.
+`normalizeLayout` keeps the field only when it differs from the default, which
+starts at the widest slot. Releases before 1.5 calculated the numbers from the
+widths each time. A divider that passed the middle then made two windows trade
+sides, and each split gave the apps other places.
 
-**A drop rebuilds the shape from a tree, not by patching indices.**
-`placeTree` turns weights, cells and pins into slots-of-parts-carrying-apps;
-`movePlaceInto` edits that; `placeTreeToShape` turns it back and renumbers every
-pin from the new fill order. Patching place numbers in place is the version of
-this that looks simpler and silently scrambles the pins, because removing one
-place renumbers all the others.
+**An edit of the shape is a tree edit.** `placeTree` turns a layout into slots of
+parts of pieces, and each piece holds its number. `splitPlace`, `mergePlaces`,
+`removePlace` and `movePlace` change that tree. `treeShape` turns it back into
+`{ weights, cells, numbers, moved }`. `moved` maps each old number to the new one,
+with 0 for a place that is gone. `applyShape` writes the shape and moves the pins
+and the catches in every profile. Do not write `weights`, `cells` or `numbers` in
+another way, because then the apps stay behind. A test looks for that.
 
 **Overflow is a drawing rule, and it stays one.** The canvas asks `slotRects`
 for `drawnCount` places — the larger of the shape and the windows open — so the
@@ -93,9 +106,7 @@ comparing `cells[i]` to a number is how `describeLayout` once printed "25×100".
 Overflow stacking is the same mechanism (it adds parts to one slot, evened
 out), which is why the two collapsed into one code path — and it counts
 *places*, not parts, since a divided part is worth several. The fuzzer caught
-that one. Every edit that
-inserts or drops a slot has to move both arrays together, hence the `shape*`
-functions.
+that one.
 
 **`evenWeights` caps at MAX_SLOTS; a stack does not.** Eleven windows in one
 slot is eleven parts whatever the slot cap says, so the runtime builds those
@@ -121,23 +132,17 @@ They live on the profile keyed by layout id (`profile.catches[layoutId]`), not
 on the layout: layouts are shared between profiles, and switching profiles is
 meant to change which apps live where. Two consequences that are easy to miss —
 `forkPreset` has to copy them, because the id they are keyed by is the thing it
-just changed; and a place number is a place number, so a drop or a swap has to
-renumber them alongside the pins. `movedCatches`/`swappedCatches` do that by
-handing them to the pin functions dressed as pins, which works because the shape
-those produce is built from weights and parts and never from what is sitting in
-them.
+just changed; and a place number is a place number, so `applyShape` and
+`swappedCatches` renumber them alongside the pins.
 
-**Three ways to name a place, and they are not the same.** A tile's number is
-its index in fill order (what a pin stores). `rectSlotPositions` maps that to
-the *positional* slot in `weights`, which is what a shape edit needs. And the
-generated Lua keys slot targeting by window class. Mixing them up is the
-easiest bug to write here.
+**Two ways to name a place.** Its number is what a pin, a catch and the user see.
+Its address `{ slot, part, piece }` is where it sits in `weights` and `cells`, and
+`placeAddresses` gives the addresses in the order of the numbers. The dividers of
+the canvas need the address. Everything else takes the number.
 
-**Slot order is not window order.** `ratioRects` builds cells in *positional*
-order and then hands them out in *fill* order (widest slot first, ties by
-position). Both halves are mirrored in Lua, and `fill_order` needs its explicit
-index tiebreak because `table.sort` is unstable — without it, an even split
-would reshuffle its windows on every recalculation.
+**A window past the last place gets the next number.** So one more window never
+moves the ones that are open. `ratioCells` and its copy in Lua give those numbers
+to the slot that `overflow` names.
 
 **The geometry exists twice.** `slotRects()` in JavaScript draws the canvas;
 `W.rects` in `LUA_RUNTIME` places the windows. They must agree exactly, so
@@ -154,7 +159,24 @@ bypass `hyprctlEvalArgs`.
 
 ## Hyprland API notes
 
-Established by probing 0.56.2; the Lua stubs are at `/usr/share/hypr/stubs/hl.meta.lua`.
+Established by probing 0.56.2 and 0.57.2. The Lua stubs are at
+`/usr/share/hypr/stubs/hl.meta.lua`.
+
+- **A named workspace has no id since 0.57.** `id` is `nil` in Lua and `null` in
+  JSON, and Quickshell reports `-1`. A key in a Lua table must not be `nil`, so
+  one open named workspace stopped each sync. `address` is the selector, and a
+  rename changes only `name`.
+- **A new layout on the visible workspace gives the keyboard to a window.** The
+  panel loses it, and the next key goes to that window. So `Panel.holdKeyboard`
+  asks for the keyboard in the exclusive way while `HyprlandSync.busy` is true.
+- **No event tells about a layout change.** `followLiveLayouts` compares the
+  layouts that Hyprland reports with the ones that ran before.
+- `layout = ""` in a workspace rule means dwindle. It does not mean "the default".
+- `hl.dsp.window.swap({ window = …, target = … })` trades two windows on a Lua
+  layout. Both take `"address:0x…"`.
+- Hyprland can float every window of a workspace through Omarchy's
+  `o.workspace_mode`. The tiled layout stays as it was, so a claim has to end that
+  mode first. `end_floating` in the runtime reads the files that Omarchy reads.
 
 - `hl.layout.register(name, { recalculate, layout_msg })` — the layout is then
   referenced as `lua:name`. Without the `lua:` prefix, Hyprland silently falls
@@ -290,19 +312,26 @@ Established by probing 0.56.2; the Lua stubs are at `/usr/share/hypr/stubs/hl.me
   opens the copy that is already open, else the one on the focused monitor.
   The bar's own `pickPanelSlot` uses the same order.
 
-- `omarchy plugin enable` places a bar widget; mounting a `service` kind needs an
-  entry in shell.json's top-level `plugins[]`. A plugin declaring both, enabled
-  normally, gets the widget and **not** the service. `Panel.qml` therefore does
-  its own syncing and never assumes `Service.qml` is running.
-- `omarchy-shell shell rescanPlugins` reloads plugin code but does not always
-  re-instantiate a live bar widget. Use `omarchy restart shell` when testing
-  anything that runs at construction.
+- The shell mounts `Service.qml` beside the bar widget, and one panel on each
+  monitor. So with 2 monitors, 3 copies run in one process. **One copy leads.**
+  `Shared.js` is a `.pragma library`, so all copies see one record, and the copy
+  with the lowest `rank` does the work in the background: `refresh()`, the watch
+  on Omarchy's files, and the events of Hyprland. `sync()` is for an action of the
+  user and runs in the copy that the user works in. `Panel.qml` still does its own
+  sync, because `Service.qml` can be missing.
+- **`omarchy-shell shell reloadPlugins` keeps the old code in memory.** Use
+  `omarchy restart shell` to test a change.
 - A `FileView` can stay silent for a missing path. `ConfigStore` confirms absence
   twice before it permits a first-run sync. A pending read never authorizes a write.
-- **SUPER+L is a separate writer.** `OmarchyToggleFollow` records each file's
-  inode, timestamps, size, and layout. Only changed files or explicit inotify
-  events count as live toggles. Startup protects custom workspace and monitor
-  layouts. Directory changes and unchanged polls do not repeat old choices.
+- **`Super + L` belongs to Omarchy, and the user's last choice wins.** The plugin
+  only lets go of a workspace after it. It never takes one because of it. Three
+  signs exist: a file for the workspace that says `floating`, a layout of Hyprland
+  where one of ours ran, and Omarchy's notification file, which it writes after
+  each press. A pick in the panel later deletes the file of that workspace,
+  because Omarchy starts the next press from it.
+- `Shared.state.released` holds the workspaces that the plugin let go of until the
+  next sync tells Hyprland. A pick can come before that sync. Without the record,
+  the runtime takes it for the old claim and leaves the windows floating.
 
 ## Config and operation order
 
@@ -319,20 +348,31 @@ cache can retain old monitor mappings after a swap. App actions wait for sync.
 A swap waits for earlier actions, updates the document after success, and then
 requests another full sync. Failed prerequisites release a pending swap.
 
+A sync that fails runs again after 1, 2, 4 seconds and so on, up to 30. A save that
+fails runs again up to 5 times.
+
 The generated file changes only when its content changes. This prevents reload
 loops when a user loads it through `require`.
 
-## Named workspace ownership
+## Who owns a workspace
 
-Named workspaces need an assignment, a monitor default, or `manageNamed: true`.
-The panel sets `manageNamed` for `All workspaces`. The `hyprland` assignment
-releases one named workspace even when a broader default applies.
+`"hyprland"`, or `Model.UNMANAGED`, is the choice for "Omarchy decides". It is the
+default of a new profile. `isWorkspaceManaged` decides if a workspace gets a rule,
+and a workspace without a choice gets none. A choice comes from the workspace, then
+from its monitor, then from the `fallback` of the profile. The fallback reaches a
+named workspace only with `manageNamed: true`.
 
-The runtime records a claimed workspace's previous layout. Release restores that
-layout unless another writer already changes it. Workspace rule fields remain intact.
-Live ids connect name changes within a session. Persistent config keys remain names.
-Name swaps re-key all profiles together. Intermediate duplicate names retain the
-last unambiguous identity map.
+Version 1 of the document had no word for this. It stored `dwindle` as the default,
+and that replaced the default layout of Omarchy on every workspace.
+`upgradedConfig` turns an unmarked `dwindle` default into `hyprland`.
+
+The runtime records the layout that a workspace had before the claim in `W.owned`.
+`W.let_go` puts it back, unless somebody else set another one. A swap trades the
+entries of the two numbers. Fields such as `monitor` in the rule stay as they are.
+
+Live ids connect name changes within a session. The document uses names. A swap of
+names changes the keys in all profiles together. While two workspaces have the same
+name for a moment, the last clear map stays in use.
 
 ## App launches and tab groups
 
@@ -342,16 +382,25 @@ The runtime disables the old follow callback during an upgrade.
 
 `group` is the number of windows to restore, from 1 to 32. It uses one slot.
 Canvas counts use layout targets. Launch counts use individual windows, with
-floating dialogs excluded for group pins. Capture retains group membership metadata.
+floating dialogs excluded for group pins.
+
+**A capture cuts the screen with straight lines.** `cutShape` finds the slots, then
+their parts, then the pieces of a part. `captureLayout` does that for columns and
+for rows, and `captureError` picks the one that is closer to the screen. Sizes near
+a round value become round, because the gaps are not part of a layout. A fourth
+level has no form in a layout, so those windows stand next to each other by area.
+The pins cannot tell two windows of one app apart. So `W.arrange` gets the address
+of the window in each place, and it trades the ones that are not there. It runs in
+its own eval after the sync, because a rule change takes effect after the eval
+returns.
 
 Hyprland already provides one layout target per group. Keep the geometry engine
 independent of client-list member counts. Group restore uses `HL.Group:add` and
 preserves mixed-class and locked groups. `hl.on` returns a subscription with a
 `remove()` method. Reapply replaces the plugin's group subscriptions.
 
-Terminal classes use a short hash for named workspaces. New launches avoid
-classes retained by existing pins after a rename or swap. Saved commands preserve
-the classes used by older pins.
+Terminal classes use a short hash for named workspaces. A new launch does not use a
+class that another pin still has after a rename or a swap.
 
 **Editing a shipped layout forks it.** `Panel.forkPreset` runs inside the same
 `store.stage`/`store.mutate` as the edit, so the copy and the change land in one
@@ -368,9 +417,18 @@ carries the terminal's class. Both are solved by asking the terminal for a
 class of ours — but GTK refuses an app id without a dot, so `ghostty
 --class=nvim` is silently ignored, and ghostty additionally hands a second
 invocation to the running instance unless `--gtk-single-instance=false` is
-passed. Hence `omarchy.wsl.<slug>`, and hence the pin carrying `command`: no
-desktop entry mentions that class, so the pin is the only record of how to make
-such a window again. Established by probing ghostty 1.2 here.
+passed. Hence `omarchy.wsl.<slug>`. No desktop entry mentions that class, so the pin
+keeps the id of the entry in `entry`. Established by probing ghostty 1.2 here.
+
+**A pin holds a reference or a reviewed command, never a derived one.** `entry` is
+the id of a desktop entry. `pinLauncher` builds the command from the installed
+entry at each launch. `command` is shell text, and it runs only with
+`reviewed: true`. The form in the panel and `pincommand` set that mark, because
+the user sees the text there. Releases before 1.5 saved the command of their own
+launches without a mark, and the older ones did not quote it. `rebuiltPins`
+replaces such a command with `entry` when an installed entry explains it. If none
+does, the app shows `Review` and nothing starts it. Each function that builds a pin
+again has to go through `carryLauncher`.
 
 **A derived command is quoted per argument.** `rebuildCatalog` in `Panel.qml`
 turns the parsed `DesktopEntry.command` array into text with
@@ -402,6 +460,10 @@ loaded. Two rules: every function takes what it acts on (nothing reads
 not), and arguments are not optional — Quickshell enforces arity, so `pin` takes
 three and callers pass `""` for no slots. A test asserts both.
 
+A named workspace has two names after a rename: the key, which Hyprland uses as the
+selector, and the name that the bar shows. A command takes both. The document holds
+the key. `commandWorkspace` and `commandLabel` translate.
+
 ## Validation
 
 Run all three before committing:
@@ -415,6 +477,20 @@ omarchy plugin validate .
 `qmllint` cannot resolve `qs.Commons` / `qs.Ui` outside Quickshell, so unresolved-
 import warnings are expected — the first-party plugins produce the same ones.
 Read it for syntax errors and genuine property mistakes.
+
+To check the types too, give `qmllint` a folder with the path of the modules. Do the
+same with the source of an older Omarchy to see what is missing there:
+
+```sh
+shell=/usr/share/omarchy/shell; lint=$(mktemp -d); mkdir "$lint/qs"
+for module in Commons Ui services; do cp -r "$shell/$module" "$lint/qs/"; done
+/usr/lib/qt6/bin/qmllint -I "$lint" *.qml 2>&1 |
+  grep -E '\[(missing-property|import)\]' | grep -v 'type "QObject"'
+```
+
+With Omarchy 4.0.6, only `Style.duration`, `Commons.IpcRegistry`, `OverlayWindow`
+and `Util.readingKey` are missing. The first two have a guard, and only the overview
+uses the other two.
 
 ## Manual check
 
@@ -439,3 +515,6 @@ hyprctl -j clients | jq -r '.[] | select(.class == "foot") | .workspace.id'
 ```
 
 The new window must be on 9 and the active workspace must not have changed.
+
+`omarchy-shell shell reloadPlugins` keeps the old code, so start the shell again
+with `omarchy restart shell` before you look at a change.

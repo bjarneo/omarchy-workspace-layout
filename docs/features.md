@@ -1,93 +1,112 @@
 # Features
 
+## Version 1.5
+
+**What is new**
+
+- The panel has a new design. The workspaces, the layouts, the canvas and the
+  apps are one page from top to bottom, and each control has a clear name.
+- The full panel works with the arrow keys, `Enter`, `Delete` and `Esc`.
+- A window keeps its place when you change the shape. Before, a divider that
+  passed the middle made two windows trade sides.
+- A split cuts only the place that you point at. Before, it could cut the full
+  column and move other apps.
+- Drag a place onto another, and the two windows trade places. Before, this
+  moved only apps with a fixed place.
+- `Capture` keeps each window where it is, also when the windows are in
+  `Dwindle`. Before, it could read only columns with rows in them.
+- `Monocle`, the fourth layout of Hyprland, is in the list.
+- `Omarchy` is a layout in the list. It means that the plugin leaves the
+  workspace alone.
+
+**What changes for you**
+
+- A workspace without a layout from you gets no rule from the plugin. Older
+  versions gave it `dwindle`, and that replaced the default layout of Omarchy.
+- `Super + L` always wins. The plugin lets go of the workspace, and you can pick
+  a layout in the panel again.
+- Older versions saved the command of an app without a review. The plugin builds
+  the command again from the installed app. If it cannot do that, it asks you to
+  read the command before it runs.
+- The config file has version 2. The plugin converts an older file.
+
+**What is corrected**
+
+- Hyprland 0.57 gives a named workspace no id. That stopped each layout change
+  while such a workspace was open.
+- The commands take a named workspace by the name that the bar shows, also after
+  a rename.
+- The panel shows the 10 workspaces of its own monitor when Omarchy gives each
+  monitor 10 of them.
+- Several copies of the plugin no longer send the same change to Hyprland. With 2
+  monitors, an old layout could come back.
+- The panel keeps the keyboard when a layout changes. Before, the text that you
+  typed next went to a window.
+- A restart of the shell no longer leaves an `inotifywait` process behind.
+- The plugin tries again when it cannot save the config file.
+
 ## Version 1.4
 
 - Show every workspace in use on one screen with `overview`. Each card shows
   the layout and the apps. Click a card or press its number to go there.
 - Start a new workspace from the overview. The panel opens on it to pick a
   layout, and nothing changes until you pick one.
-- Open the panel on the focused monitor when a keybinding or a script asks
-  for it.
-- Answer the command line from one copy of the panel on Omarchy 4.5, with no
-  warning for each extra monitor.
+- Open the panel on the focused monitor when a key or a script asks for it.
+- Answer the command line from one copy of the panel on Omarchy 4.5.
 - Read the palette correctly on Qt 6.12.
 
 ## Version 1.3
 
-- Swap numbered workspaces with their windows, layouts, pins, and login marks.
-- Follow explicit panel and CLI launch requests once.
-- Edit custom app classes and launch commands in the panel.
-- Restore same-class tab groups and capture each group as one place.
-- Preserve named workspace ownership and follow workspace renames across profiles.
-- Preserve the last good config during delayed reads and read errors.
-- Follow changed Super+L files without replaying unrelated workspace choices.
-- Refresh the active plugin layout after a Hyprland reload.
+- Swap numbered workspaces with their windows, layouts, apps and login marks.
+- Follow a launch from the panel or the command line one time.
+- Edit the window class and the command of an app in the panel.
+- Restore a tab group, and capture each group as one place.
+- Follow a workspace that gets a new name, in all profiles.
+- Keep the last good config when a read fails.
+- Lay the windows out again after a Hyprland reload.
 
-Everything the plugin does, in one list.
+## Everything the plugin does
 
-- Use numeric or named workspaces for layouts, app pins, and startup entries
-- Decide how a Hyprland workspace splits its screen, by dragging the dividers
-  rather than resizing windows one at a time
-- Save a shape as a layout, give it a name, and reuse it on any workspace
-- Give a layout to one workspace, to every workspace on one monitor, or to all
-  of them
-- Save the whole arrangement as a profile and switch the lot when the work
-  changes
-- Pin an app to a workspace so it opens there wherever you launch it from,
-  using a Hyprland window rule
-- Pin an app to a numbered place, or to several places at once
-- Or catch one: give a *layout* a place for an app, kept on every workspace
-  running that shape, with nothing moved anywhere
-- Put several apps in one place; whichever is open takes it
-- Search every app installed on the machine, not just what is running
-- Read names and launch commands from desktop entries
-- One button opens everything the workspace is missing, one window per empty
-  place
-- Mark a workspace `at login` and it opens its own apps once per session, with
-  no autostart entries to write
-- Terminal apps like nvim and btop open in your terminal under a class the pin
-  can match
-- A pin corrects itself when a launch opens a window under a different class,
-  as webapps and terminal apps do
-- A pin remembers the command that opened it and the readable name of the app
-- Windows an app already has are collected onto its workspace when you pin it
-- Split a slot the other way, so a column becomes a top and a bottom
-- Split that half again, three levels deep: columns, then rows, then columns
-- Drag the divider at every level, including the one inside a split
-- Dividers snap to halves, thirds, quarters, fifths and the golden ratio; hold
-  Shift to drag free
-- Extra windows past the last place are drawn stacked and can be clicked and
-  given apps; one button writes them into the shape when you want them kept
-- Editing a shipped layout makes a copy called custom-xxxx and leaves the
-  original alone
-- Capture builds a layout plus pins from the windows already on screen
-- Drag one tile onto another and the two swap their apps
-- Hold a tile near an edge and that half lights up; drop it there and the place
-  splits, your app takes the half, and the place it came from disappears
-- Hover a tile for two arrows that split it either way
-- Right-click a tile to split, merge, remove, even out, clear its apps, or put
-  an app in it
-- Right-click a workspace to hand it back to Hyprland, capture it, clear its
-  apps, or swap it with another workspace — windows, tiling, layout, pins and
-  the at-login mark all go with their workspace
-- App names are drawn inside the tiles they live in
-- The tile you are carrying follows the cursor with its name and target
-- The bar icon is a live miniature of the layout the focused workspace is
-  running
-- Omarchy's Super+L dwindle/scrolling toggle is followed, so the bar and the
-  panel match the workspace Hyprland is actually tiling
-- Clicking a workspace takes you to it
-- An overview shows every workspace in use on one screen, with its layout and
-  its apps. Click a card or press its number to go there. The last card starts
-  a new workspace and opens the panel on it
-- The panel scrolls when it grows taller than the screen
-- Restore defaults puts back the shipped layouts, one profile, and every
-  workspace on Hyprland's own tiling
-- 22 command-line commands: status, workspace, json, profiles, apply,
+**Layouts**
+
+- Decide how a workspace splits its screen: drag a divider, and the windows move.
+- Use columns, rows or a grid, with up to 8 places.
+- Cut a column into rows, and a row into columns again.
+- Snap to halves, thirds, quarters, fifths and the golden ratio. Hold `Shift` for
+  any size.
+- Save a shape under a name and use it on more than one workspace.
+- Keep the layouts that come with the plugin. A change makes a copy.
+- Make a layout from the windows that are open now.
+- Decide where extra windows go, and what happens to empty places.
+
+**Workspaces**
+
+- Give a layout to one workspace, to one monitor or to all workspaces.
+- Use numbered and named workspaces, and the 10 workspaces that Omarchy gives
+  each monitor.
+- Let two workspaces trade numbers, with their windows, apps and layouts.
+- See all workspaces that are in use on one screen with the overview.
+- Give a workspace back to Omarchy, or use `Super + L` as usual.
+
+**Apps**
+
+- Open an app on one workspace, wherever you start it.
+- Give an app a place, or more than one place.
+- Keep a place for an app on each workspace with one layout.
+- Search in all installed apps and all open windows.
+- Open all apps of a workspace with one button, or at login.
+- Open terminal apps such as `nvim` in your terminal, with a place of their own.
+- Use a command of your own, for example for two profiles of one browser.
+- Restore up to 32 windows of an app as one tab group.
+
+**Profiles, command line and files**
+
+- Keep everything in a profile, and switch the profile with one click.
+- Control everything with 22 commands: status, workspace, json, profiles, apply,
   layouts, set, reset, swap, pin, pincommand, group, unpin, catchapp, capture,
-  launch, overview, open, close, show, hide, toggle
-- The config is plain JSON you can edit by hand, and it reloads within a second
-- Anything malformed in it is repaired rather than refused
+  launch, overview, open, close, show, hide and toggle.
+- Edit the JSON file by hand. The plugin reads it again and repairs wrong values.
+- See the layout of the current workspace as a picture in the bar.
 
-See [cli.md](cli.md) for what each command prints, and the
-[README](../README.md) for how the panel is used.
+[cli.md](cli.md) explains each command. The [README](../README.md) explains the
+panel.
