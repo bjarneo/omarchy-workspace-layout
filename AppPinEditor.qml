@@ -165,7 +165,7 @@ Rectangle {
     }
 
     Note {
-      text: "Tabs is the number of windows to open as one tab group in the first place. Use 0 for separate windows."
+      text: "Tabs is the number of windows to open as one tab group in the first place. Apps with tabs in the same place share the group. Use 0 for separate windows."
     }
 
     Note {

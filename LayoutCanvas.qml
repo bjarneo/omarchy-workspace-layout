@@ -25,6 +25,9 @@ Item {
   // Per slot, the apps pinned to it — element 0 is slot 1. Drawn inside the
   // tile, because "which app lives here" is a property of the place.
   property var slotApps: []
+
+  // Per slot, the number of tabs that its apps open as, or 0 for windows.
+  property var slotTabs: []
   property color foreground: Commons.Color.popups.text
   property color accent: Commons.Color.accent
   property real aspect: 16 / 9
@@ -194,7 +197,7 @@ Item {
     if (root.overControl === "divider") return "Drag to resize, double-click for equal sizes"
     if (root.overControl === "along") return root.horizontal ? "Split side by side" : "Split top and bottom"
     if (root.overControl === "across") return root.horizontal ? "Split top and bottom" : "Split side by side"
-    if (root.overPlace > 0) return "Click to add an app, right-click for more, drag to swap"
+    if (root.overPlace > 0) return "Click to add an app, right-click for more" + (root.rects.length > 1 ? ", drag to swap" : "")
     return ""
   }
 
@@ -332,6 +335,9 @@ Item {
           return (list instanceof Array && list.length > tile.index && list[tile.index] instanceof Array)
             ? list[tile.index] : []
         }
+        // The full screen is one tab group with the tabbed layout. There, 3 tabs
+        // stand for any number of windows.
+        readonly property int tabs: root.spec.kind === "tabbed" ? 3 : Math.min(8, root.slotTabs[tile.index] || 0)
 
         x: modelData.x * stage.width
         y: modelData.y * stage.height
@@ -460,7 +466,7 @@ Item {
           // shape is fiddled with far more often than it is configured, and
           // right-clicking for every split is a lot of right-clicking.
           Row {
-            anchors.top: parent.top
+            anchors.top: tabHeader.visible ? tabHeader.bottom : parent.top
             anchors.right: parent.right
             anchors.margins: Style.spacing.xxs
             spacing: Style.spacing.xxs
@@ -576,9 +582,30 @@ Item {
             }
           }
 
+          // The header of a tab group, where Hyprland draws it.
+          Row {
+            id: tabHeader
+            x: Style.spacing.xs
+            y: Style.spacing.xs
+            width: parent.width - Style.spacing.xs * 2
+            visible: tile.tabs > 0
+            spacing: Style.spacing.xxs
+
+            Repeater {
+              model: tile.tabs
+
+              Rectangle {
+                required property int index
+                width: (tabHeader.width - tabHeader.spacing * (tile.tabs - 1)) / tile.tabs
+                height: Style.space(4)
+                color: Util.alpha(root.accent, index === 0 ? 0.9 : 0.4)
+              }
+            }
+          }
+
           Text {
             anchors.left: parent.left
-            anchors.top: parent.top
+            anchors.top: tabHeader.visible ? tabHeader.bottom : parent.top
             anchors.leftMargin: Style.spacing.xs
             anchors.topMargin: Style.spacing.xxs
             // The number that pins, menus and the command line use, so it shows

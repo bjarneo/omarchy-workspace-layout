@@ -1093,7 +1093,7 @@ function normalizeProfile(raw, layouts) {
     if (match === null) continue
     var pin = normalizePin(rawPins[app])
     if (pin === null) continue
-    if (pin.group && slotKeys(match).length !== 1) {
+    if (pin.group && slotKeys(match).length === 0) {
       var ungrouped = JSON.parse(JSON.stringify(rawPins[app]))
       delete ungrouped.group
       pin = normalizePin(ungrouped)
@@ -1546,7 +1546,7 @@ function pinEditorError(config, original, match, command, slots, group) {
   if (!isFiniteNumber(count) || Math.round(count) !== count || count < 0 || count > MAX_GROUP_WINDOWS) {
     return "Use a group count from 0 to " + MAX_GROUP_WINDOWS + "."
   }
-  if (count > 0 && slotKeys(clean).length !== 1) return "A tab group must match one window class."
+  if (count > 0 && slotKeys(clean).length === 0) return "Tabs need a plain window class, not a pattern."
   return ""
 }
 
@@ -2048,6 +2048,48 @@ function slotApps(config, workspaceId, monitorName) {
     }
   }
   return out
+}
+
+// The apps that have a place, whether they share it as tabs, and how many tabs
+// that is. `pins` comes from pinsForWorkspace.
+function placeTabs(pins, place) {
+  var here = pins.filter(function(pin) { return pin.slots.indexOf(place) !== -1 })
+  var on = here.length > 0 && here.every(function(pin) { return pin.group > 0 })
+  return {
+    apps: here.map(function(pin) { return pin.match }),
+    on: on,
+    count: on ? here.reduce(function(sum, pin) { return sum + pin.group }, 0) : 0
+  }
+}
+
+// The apps of a place become one tab group, or separate windows again. Tabs are
+// in one place, so an app with 2 places gets 2 tabs in this one.
+function setPlaceTabs(config, workspaceId, place, on) {
+  var pins = activeProfile(config).pins
+  placeTabs(pinsForWorkspace(config, workspaceId), place).apps.forEach(function(match) {
+    if (on) {
+      pins[match].group = pins[match].group || Math.min(MAX_GROUP_WINDOWS, pins[match].slots.length)
+      pins[match].slots = [place]
+    } else delete pins[match].group
+  })
+}
+
+// Where an app goes when the user points at a place, or at no place, which is 0.
+// An app is not one window: a second place gives it a second window, and a place
+// that it already has goes away. Tabs are in one place, so an app with tabs
+// moves. An app that comes to a place with tabs is one more tab, and it is a
+// window again when it leaves. A number of tabs that the user set stays.
+function aimedPin(config, workspaceId, match, place) {
+  var pin = activeProfile(config).pins[match] || {}
+  var slots = pin.slots instanceof Array ? pin.slots.slice() : []
+  var at = slots.indexOf(place)
+  var goal = place > 0 ? (at === -1 ? place : 0) : (slots[0] || 0)
+  var others = pinsForWorkspace(config, workspaceId).filter(function(other) { return other.match !== match })
+  var group = pin.group > 1 ? pin.group : (placeTabs(others, goal).on ? 1 : 0)
+  if (place > 0 && (group > 0 || pin.group > 0)) slots = at === -1 ? [place] : []
+  else if (place > 0 && at === -1) slots.push(place)
+  else if (place > 0) slots.splice(at, 1)
+  return { slots: slots, group: group }
 }
 
 // The catch rules a layout carries, as a sorted list, so the generated file is
@@ -3412,14 +3454,15 @@ function captureLayout(windows, area) {
     if (!isFiniteNumber(box.x) || !isFiniteNumber(box.y)) continue
     if (!isFiniteNumber(box.w) || !isFiniteNumber(box.h) || box.w <= 0 || box.h <= 0) continue
     box.apps = []
-    var homogeneous = true
     for (j = 0; j < target.members.length; j++) {
       var name = normalizeAppMatch(target.members[j].class)
-      if (name !== box.match) homogeneous = false
-      if (name !== null && box.apps.indexOf(name) === -1) box.apps.push(name)
+      if (name === null) continue
+      if (box.apps.indexOf(name) === -1) {
+        box.apps.push(name)
+        appearances[name] = (appearances[name] || 0) + 1
+      }
+      if (target.grouped) groups[name] = (groups[name] || 0) + 1
     }
-    for (j = 0; j < box.apps.length; j++) appearances[box.apps[j]] = (appearances[box.apps[j]] || 0) + 1
-    if (target.grouped && homogeneous) groups[box.match] = target.members.length
     items.push(box)
   }
   if (items.length === 0) return null
@@ -3548,7 +3591,11 @@ var LUA_RUNTIME = [
   '-- because the same app pinned to slot 1 of one workspace must not claim',
   '-- slot 1 of every other workspace it happens to open on.',
   'W.slots = {}',
+  'W.old_groups = W.groups or {}',
   'W.groups = {}',
+  '-- workspace -> tab key -> the windows that had a chance to join, by window_id.',
+  'W.collected = W.collected or {}',
+  'W.grouping, W.tab_timer = false, nil',
   '',
   '-- The selector of a live workspace, in the form that the W.set_slot calls',
   '-- below use. A named workspace has a negative id, or none since Hyprland 0.57.',
@@ -3557,135 +3604,252 @@ var LUA_RUNTIME = [
   '-- Disable the old follow hook during a live upgrade.',
   'W.follow_window = function() end',
   '',
-  'local function compatible_group(group, class)',
-  '  if not group then return true end',
-  '  if group.locked or group.denied then return false end',
-  '  for _, member in ipairs(group.members or {}) do',
-  '    if member.class ~= class then return false end',
-  '  end',
-  '  return true',
+  'local function live_workspace(ws)',
+  '  local ok, live = pcall(function() return hl.get_workspace(ws) end)',
+  '  return ok and live or nil',
   'end',
   '',
-  'function W.group_app(ws, class)',
-  '  if W.is_tabbed and W.is_tabbed(ws) then return end',
-  '  if not W.groups[ws] or not W.groups[ws][class] or W.grouping then return end',
-  '  if not hl.dsp.group or type(hl.dsp.group.toggle) ~= "function" then return end',
+  '-- Tab groups. Windows with the same tab key on a workspace are one group. Apps',
+  '-- that share a place have the number of that place as their key, and an app',
+  '-- without a place has a key of its own. `false` is an app without tabs, on a',
+  '-- workspace where other apps have them. With the tabbed layout, all windows',
+  '-- belong together.',
+  'local ALL = true',
+  '',
+  'function W.set_group(ws, class, key)',
+  '  W.groups[ws] = W.groups[ws] or {}',
+  '  W.groups[ws][class] = key',
+  'end',
+  '',
+  '-- The layout has to run, too: Super+L can replace it before this file knows.',
+  'function W.is_tabbed(ws)',
+  '  local owned = W.owned[ws]',
+  '  if not owned or not owned.tabbed then return false end',
+  '  local live = live_workspace(ws)',
+  '  return live ~= nil and live.tiled_layout == owned.layout',
+  'end',
+  '',
+  'local function can_group()',
+  '  return not W.grouping and hl.get_windows and hl.dsp.group and type(hl.dsp.group.toggle) == "function"',
+  'end',
+  '',
+  '-- Each change of a group starts the layout again, so only one runs at a time.',
+  '-- Hyprland drops the focus of a window that is not the tab in front, also when',
+  '-- that takes only a moment. A new focus moves the pointer, so that goes back.',
+  'local function change_groups(work)',
+  '  local focused = hl.get_active_window and hl.get_active_window()',
   '  W.grouping = true',
-  '  local ok, err = pcall(function()',
-  '    local windows, group = {}, nil',
-  '    for _, win in ipairs(hl.get_windows({ class = class })) do',
-  '      if win.mapped and not win.floating and workspace_key(win.workspace) == ws',
-  '          and compatible_group(win.group, class) then',
-  '        windows[#windows + 1] = win',
-  '        if win.group then group = win.group end',
+  '  local ok, err = pcall(work, focused)',
+  '  if focused and hl.get_active_window() ~= focused then',
+  '    pcall(function()',
+  '      local at = hl.get_cursor_pos()',
+  '      hl.dispatch(hl.dsp.focus({ window = focused }))',
+  '      hl.dispatch(hl.dsp.cursor.move({ x = at.x, y = at.y }))',
+  '    end)',
+  '  end',
+  '  W.grouping = false',
+  '  if not ok then error(err, 0) end',
+  'end',
+  '',
+  '-- A group that the user locked, or that refuses windows, stays as it is.',
+  'local function is_open(group)',
+  '  return group ~= nil and not group.locked and not group.denied',
+  'end',
+  '',
+  '-- A new window can get the address of a closed one, but never its stable id.',
+  'local function window_id(win) return win.stable_id or win.address end',
+  '',
+  '-- Out of its tab group. Hyprland 0.55 cannot do that, so the window stays.',
+  'local function take_out(win)',
+  '  return pcall(function() win.group:remove(win) end)',
+  'end',
+  '',
+  '-- Put the windows with one tab key into one group. The tab in front stays in',
+  '-- front.',
+  'function W.join_tabs(ws, key)',
+  '  if not key or not can_group() then return end',
+  '  local keys = W.groups[ws] or {}',
+  '  local function belongs(win) return key == ALL or keys[win.class] == key end',
+  '  -- How well a group can take the windows, or 0. A group with an app of another',
+  '  -- key is the work of the user. One that also has an app without a key takes',
+  '  -- new windows, but the windows in it do not move to another group.',
+  '  local function rank(group, focused)',
+  '    if not is_open(group) then return 0 end',
+  '    local best = focused and focused.group == group and 3 or 2',
+  '    for _, member in ipairs(group.members) do',
+  '      if not belongs(member) then',
+  '        if keys[member.class] then return 0 end',
+  '        best = 1',
   '      end',
+  '    end',
+  '    return best',
+  '  end',
+  '  change_groups(function(focused)',
+  '    W.collected[ws] = W.collected[ws] or {}',
+  '    local known, seen = W.collected[ws][key] or {}, {}',
+  '    local loose, windows, group, best = {}, {}, nil, 0',
+  '    for _, win in ipairs(hl.get_windows()) do',
+  '      if win.mapped and not win.floating and workspace_key(win.workspace) == ws and belongs(win) then',
+  '        local fits = win.group and rank(win.group, focused)',
+  '        if fits ~= 0 then seen[window_id(win)] = true end',
+  '        if not fits then loose[#loose + 1] = win',
+  '        elseif fits > 1 then windows[#windows + 1] = win end',
+  '        if fits and fits > best then group, best = win.group, fits end',
+  '      end',
+  '    end',
+  '    W.collected[ws][key] = seen',
+  '    -- Super+G took all tabs apart. The next Super+G makes a group again, and',
+  '    -- then they all come back.',
+  '    if not group then',
+  '      for _, win in ipairs(loose) do',
+  '        if known[window_id(win)] then seen.apart = true return end',
+  '      end',
+  '    end',
+  '    -- Hyprland moves a group as a whole. So a window that the user took out of',
+  '    -- the tabs stays out, and can go to another workspace alone.',
+  '    for _, win in ipairs(loose) do',
+  '      if known.apart or not known[window_id(win)] then windows[#windows + 1] = win end',
   '    end',
   '    if #windows == 0 then return end',
+  '    local front = group and group.current',
   '    if not group then',
+  '      -- The window that had the focus last.',
+  '      front = windows[1]',
+  '      for _, win in ipairs(windows) do',
+  '        if (win.focus_history_id or 0) < (front.focus_history_id or 0) then front = win end',
+  '      end',
   '      hl.dispatch(hl.dsp.group.toggle({ window = windows[1] }))',
   '      group = windows[1].group',
+  '      if not group then return end',
   '    end',
-  '    if not group or type(group.add) ~= "function" then return end',
   '    for _, win in ipairs(windows) do',
-  '      if win.group ~= group then group:add(win) end',
+  '      -- Hyprland can refuse a window. That one keeps a place of its own.',
+  '      if win.group ~= group then pcall(function() group:add(win) end) end',
+  '    end',
+  '    if focused and focused.group == group then front = focused end',
+  '    if not front or group.current == front then return end',
+  '    for index, member in ipairs(group.members) do',
+  '      if member == front then',
+  '        hl.dispatch(hl.dsp.group.active({ window = front, index = index }))',
+  '        return',
+  '      end',
   '    end',
   '  end)',
-  '  W.grouping = false',
-  '  if not ok then error(err, 0) end',
   'end',
   '',
-  'function W.set_group(ws, class)',
-  '  W.groups[ws] = W.groups[ws] or {}',
-  '  W.groups[ws][class] = true',
-  'end',
-  '',
-  'function W.restore_groups()',
-  '  W.restore_tabbed()',
-  '  for ws, classes in pairs(W.groups) do',
-  '    for class in pairs(classes) do W.group_app(ws, class) end',
-  '  end',
-  'end',
-  '',
-  '-- A workspace-wide group can contain different apps. Change group membership',
-  '-- outside recalculate: group:add itself triggers a layout recalculation.',
-  'function W.is_tabbed(ws)',
-  '  local live = hl.get_workspace(ws)',
-  '  local layout = live and live.tiled_layout or ""',
-  '  local prefix = "lua:omarchy-wsl-"',
-  '  local spec = layout:sub(1, #prefix) == prefix and W.specs[layout:sub(#prefix + 1)]',
-  '  return spec and spec.kind == "tabbed" or false',
-  'end',
-  '',
-  'function W.restore_tabbed()',
-  '  if W.grouping or not hl.get_windows or not hl.get_workspace then return end',
-  '  if not hl.dsp.group or type(hl.dsp.group.toggle) ~= "function" then return end',
-  '  W.grouping = true',
-  '  local ok, err = pcall(function()',
-  '    local workspaces = {}',
-  '    local focused = hl.get_active_window and hl.get_active_window()',
+  '-- These apps leave the group that they are in. Other apps keep it, and it also',
+  '-- stays when all apps in it have the same key.',
+  'function W.leave_tabs(ws, leaves)',
+  '  if not can_group() or W.is_tabbed(ws) then return end',
+  '  local keys = W.groups[ws] or {}',
+  '  change_groups(function()',
   '    for _, win in ipairs(hl.get_windows()) do',
-  '      local ws = workspace_key(win.workspace)',
-  '      local group = win.group',
-  '      if win.mapped and not win.floating and ws and W.is_tabbed(ws)',
-  '          and not (group and (group.locked or group.denied)) then',
-  '        workspaces[ws] = workspaces[ws] or {}',
-  '        table.insert(workspaces[ws], win)',
-  '      end',
-  '    end',
-  '    for _, windows in pairs(workspaces) do',
-  '      local group, active = nil, nil',
-  '      for _, win in ipairs(windows) do',
-  '        if win == focused then active = win end',
-  '        if not group and win.group then group = win.group end',
-  '      end',
-  '      if active and active.group then group = active.group end',
-  '      if not group then',
-  '        local first = active or windows[1]',
-  '        hl.dispatch(hl.dsp.group.toggle({ window = first }))',
-  '        group = first.group',
-  '      end',
-  '      if group then',
-  '        local current = active or group.current',
-  '        for _, win in ipairs(windows) do',
-  '          -- Hyprland can refuse a barred window or a global group lock.',
-  '          -- Keep that target tiled separately and continue with the others.',
-  '          if win.group ~= group then pcall(function() group:add(win) end) end',
+  '      if leaves[win.class] and is_open(win.group) and workspace_key(win.workspace) == ws then',
+  '        local together, others = keys[win.class], false',
+  '        for _, member in ipairs(win.group.members) do',
+  '          if keys[member.class] ~= keys[win.class] then together = false end',
+  '          if not leaves[member.class] then others = true end',
   '        end',
-  '        if current and group.current ~= current then',
-  '          for index, member in ipairs(group.members) do',
-  '            if member == current then',
-  '              hl.dispatch(hl.dsp.group.active({ window = current, index = index }))',
-  '              break',
-  '            end',
-  '          end',
-  '        end',
+  '        if not together and others then take_out(win)',
+  '        elseif not together then hl.dispatch(hl.dsp.group.toggle({ window = win })) end',
   '      end',
   '    end',
   '  end)',
-  '  W.grouping = false',
-  '  if not ok then error(err, 0) end',
   'end',
   '',
-  'function W.schedule_tabbed()',
-  '  if W.grouping or W.tabbed_timer or not hl.timer then return end',
-  '  W.tabbed_timer = hl.timer(function()',
-  '    W.tabbed_timer = nil',
-  '    W.restore_tabbed()',
+  '-- Hyprland opens a window as a tab of the group that has the focus. An app that',
+  '-- has a place or tabs of its own on this workspace goes there instead.',
+  'function W.leave_strangers(ws, win)',
+  '  local keys, slots = W.groups[ws] or {}, W.slots[ws] or {}',
+  '  local key = keys[win.class]',
+  '  if not can_group() or not is_open(win.group) or (key == nil and not slots[win.class]) then return end',
+  '  local strangers = false',
+  '  for _, member in ipairs(win.group.members) do',
+  '    if member ~= win then',
+  '      if member.class == win.class or (key and keys[member.class] == key) then return end',
+  '      strangers = true',
+  '    end',
+  '  end',
+  '  if strangers then change_groups(function() take_out(win) end) end',
+  'end',
+  '',
+  '-- Another layout shows the windows of a tabbed workspace side by side again.',
+  'function W.split_tabs(ws)',
+  '  if not can_group() then return end',
+  '  change_groups(function()',
+  '    for _, win in ipairs(hl.get_windows()) do',
+  '      if is_open(win.group) and workspace_key(win.workspace) == ws then',
+  '        hl.dispatch(hl.dsp.group.toggle({ window = win }))',
+  '      end',
+  '    end',
+  '  end)',
+  'end',
+  '',
+  'local function any_tabbed()',
+  '  for _, owned in pairs(W.owned) do',
+  '    if owned.tabbed then return true end',
+  '  end',
+  '  return false',
+  'end',
+  '',
+  '-- For the tabbed workspaces, a moment later: a layout callback must not change',
+  '-- a group, and a new layout runs only after this file is done.',
+  'function W.schedule_tabs()',
+  '  if W.grouping or W.tab_timer or not hl.timer or not any_tabbed() then return end',
+  '  W.tab_timer = hl.timer(function()',
+  '    W.tab_timer = nil',
+  '    for ws in pairs(W.owned) do',
+  '      if W.is_tabbed(ws) then W.join_tabs(ws, ALL) end',
+  '    end',
   '  end, { timeout = 1, type = "oneshot" })',
   'end',
   '',
+  'function W.restore_groups()',
+  '  for ws, classes in pairs(W.groups) do',
+  '    if not W.is_tabbed(ws) then',
+  '      local done = {}',
+  '      for _, key in pairs(classes) do',
+  '        if not done[key] then W.join_tabs(ws, key) end',
+  '        done[key] = true',
+  '      end',
+  '    end',
+  '  end',
+  '  W.schedule_tabs()',
+  'end',
+  '',
   'function W.start_groups()',
+  '  -- What the last file said, for the apps that have other tabs now, or none.',
+  '  for ws, before in pairs(W.old_groups) do',
+  '    local now, leaves = W.groups[ws] or {}, {}',
+  '    for class, key in pairs(before) do',
+  '      if key and now[class] ~= key then leaves[class] = true end',
+  '    end',
+  '    if next(leaves) then W.leave_tabs(ws, leaves) end',
+  '  end',
+  '  W.old_groups = {}',
+  '  for ws, memory in pairs(W.collected) do',
+  '    local used = { [ALL] = W.owned[ws] and W.owned[ws].tabbed or nil }',
+  '    for _, key in pairs(W.groups[ws] or {}) do used[key] = true end',
+  '    for key in pairs(memory) do',
+  '      if not used[key] then memory[key] = nil end',
+  '    end',
+  '  end',
+  '',
   '  for _, subscription in ipairs(W.group_subscriptions or {}) do',
   '    pcall(function() subscription:remove() end)',
   '  end',
   '  W.group_subscriptions = {}',
-  '  if type(hl.on) == "function" then',
-  '    local function opened(win)',
-  '      if win and win.workspace then W.group_app(workspace_key(win.workspace), win.class) end',
-  '      W.schedule_tabbed()',
+  '  if (next(W.groups) or any_tabbed()) and type(hl.on) == "function" then',
+  '    local function arrived(win, opens)',
+  '      W.schedule_tabs()',
+  '      local ws = win and workspace_key(win.workspace)',
+  '      if not ws or W.is_tabbed(ws) or not W.groups[ws] then return end',
+  '      if opens then W.leave_strangers(ws, win) end',
+  '      W.join_tabs(ws, W.groups[ws][win.class])',
   '    end',
+  '    local function opened(win) arrived(win, true) end',
   '    W.group_subscriptions = { hl.on("window.open", opened), hl.on("window.class", opened),',
-  '      hl.on("window.move_to_workspace", W.schedule_tabbed) }',
+  '      hl.on("window.move_to_workspace", function(win) arrived(win, false) end) }',
   '  end',
   '  W.restore_groups()',
   'end',
@@ -3849,6 +4013,23 @@ var LUA_RUNTIME = [
   '  return ratio_rects(spec, n)',
   'end',
   '',
+  '-- The places that a window wants. A tab group wants those of its first app with',
+  '-- tabs, or of its first app with a place. So it does not move when another tab',
+  '-- comes to the front.',
+  'local function wanted(win)',
+  '  local ws = workspace_key(win.workspace)',
+  '  local here, keys = W.slots[ws], W.groups[ws] or {}',
+  '  if not here then return nil end',
+  '  if not win.group then return here[win.class] end',
+  '  local first = nil',
+  '  for _, member in ipairs(win.group.members) do',
+  '    local places = here[member.class]',
+  '    if places and keys[member.class] then return places end',
+  '    first = first or places',
+  '  end',
+  '  return first',
+  'end',
+  '',
   '-- Which rect each window takes. W.rects hands them back by number, the one',
   '-- that the canvas shows, so a targeted class is simply an index into that',
   '-- list, and everyone else keeps the order Hyprland handed them in, filling',
@@ -3863,17 +4044,8 @@ var LUA_RUNTIME = [
   '  local out, taken = {}, {}',
   '  for i = 1, n do',
   '    local win = targets[i].window',
-  '    local wants = nil',
-  '    if win then',
-  '      local ok, class = pcall(function() return win.class end)',
-  '      local fine, workspace = pcall(function() return win.workspace end)',
-  '      local ws = fine and workspace_key(workspace) or nil',
-  '      if ok and class and ws then',
-  '        local here = W.slots[ws]',
-  '        if here then wants = here[class] end',
-  '      end',
-  '    end',
-  '    if wants then',
+  '    local ok, wants = pcall(function() return win and wanted(win) end)',
+  '    if ok and wants then',
   '      for k = 1, #wants do',
   '        local want = wants[k]',
   '        if want >= 1 and want <= n and not taken[want] then',
@@ -3944,7 +4116,7 @@ var LUA_RUNTIME = [
   '  if n == 0 then return end',
   '  local spec = W.specs[id]',
   '  if not spec then return end',
-  '  if spec.kind == "tabbed" then W.schedule_tabbed() end',
+  '  if spec.kind == "tabbed" then W.schedule_tabs() end',
   '  local a = ctx.area',
   '  local rects = W.rects(spec, n)',
   '  local pick = W.assign(ctx.targets, n)',
@@ -3981,11 +4153,6 @@ var LUA_RUNTIME = [
   '-- Workspace rules are keyed by selector. Reissuing the same selector updates',
   '-- the existing rule in place, preserving fields such as monitor, persistent,',
   '-- and enabled.',
-  'local function live_workspace(ws)',
-  '  local ok, live = pcall(function() return hl.get_workspace(ws) end)',
-  '  return ok and live or nil',
-  'end',
-  '',
   'function W.begin_workspaces()',
   '  W.seen = {}',
   'end',
@@ -4030,7 +4197,10 @@ var LUA_RUNTIME = [
   '  end_floating(ws)',
   '  local live = live_workspace(ws)',
   '  local previous = layout_before(ws, live)',
-  '  W.owned[ws] = { layout = layout, previous = previous, workspace = live }',
+  '  local spec = layout:sub(1, 16) == ' + luaString("lua:" + LAYOUT_PREFIX) + ' and W.specs[layout:sub(17)]',
+  '  local tabbed = spec and spec.kind == "tabbed" or false',
+  '  if W.owned[ws] and W.owned[ws].tabbed and not tabbed then W.split_tabs(ws) end',
+  '  W.owned[ws] = { layout = layout, previous = previous, workspace = live, tabbed = tabbed }',
   '  -- Older Hyprland releases keep the id of a named workspace through a rename.',
   '  if live and live.id and ws:sub(1, 5) == "name:" then',
   '    W.originals[live.id] = { workspace = live, layout = previous }',
@@ -4048,6 +4218,7 @@ var LUA_RUNTIME = [
   '  if not live or live.tiled_layout == owned.layout then',
   '    hl.workspace_rule({ workspace = ws, layout = owned.previous })',
   '  end',
+  '  if owned.tabbed then W.split_tabs(ws) end',
   '  W.owned[ws] = nil',
   '  W.rules[ws] = nil',
   'end',
@@ -4241,12 +4412,20 @@ function generateLua(config, liveWorkspaceIds, workspaceMonitors, monitorBlocks)
   // last one's rule back off Hyprland.
   lines.push("W.reset_apps()")
   var pins = pinEntries(normalized)
+  var withTabs = {}
+  for (i = 0; i < pins.length; i++) {
+    if (pins[i].group) withTabs[pins[i].workspace] = true
+  }
   for (i = 0; i < pins.length; i++) {
     lines.push("W.set_app(" + luaString(pins[i].match) + ", " +
       luaString(appPattern(pins[i].match)) + ", " + luaString(pins[i].workspace) + ")")
-    var groupClasses = slotKeys(pins[i].match)
-    if (pins[i].group && groupClasses.length === 1) {
-      lines.push("W.set_group(" + luaString(pins[i].workspace) + ", " + luaString(groupClasses[0]) + ")")
+    if (withTabs[pins[i].workspace]) {
+      var tabKey = !pins[i].group ? "false"
+        : (pins[i].slots.length > 0 ? luaNumber(pins[i].slots[0]) : luaString(pins[i].match))
+      var tabs = slotKeys(pins[i].match)
+      for (var t = 0; t < tabs.length; t++) {
+        lines.push("W.set_group(" + luaString(pins[i].workspace) + ", " + luaString(tabs[t]) + ", " + tabKey + ")")
+      }
     }
     if (pins[i].slots.length === 0) continue
     // The layout callback compares classes literally, so a match it cannot
@@ -4327,14 +4506,32 @@ function gatherAppLua(match, workspaceId) {
   var quoted = []
   for (var i = 0; i < classes.length; i++) quoted.push(luaString(classes[i]))
   return [
-    "for _, class in ipairs({ " + quoted.join(", ") + " }) do",
+    LUA_WORKSPACE_KEY,
+    "local target, own = " + luaString(target) + ", {}",
+    "local classes = { " + quoted.join(", ") + " }",
+    "for _, class in ipairs(classes) do own[class] = true end",
+    // Hyprland moves a tab group as a whole, so the app leaves the tabs of other
+    // apps first. A group that the user locked keeps the app where it is.
+    "local function comes_out(win)",
+    "  for _, member in ipairs(win.group and win.group.members or {}) do",
+    "    if not own[member.class] then",
+    "      if win.group.locked then return false end",
+    "      win.group:remove(win)",
+    "      return true",
+    "    end",
+    "  end",
+    "  return true",
+    "end",
+    "for _, class in ipairs(classes) do",
     "  local ok, windows = pcall(function() return hl.get_windows({ class = class }) end)",
     "  if ok and windows then",
     "    for i = 1, #windows do",
     // follow = false is the silent move: the windows come to the workspace,
     // the view stays where the user is.
-    "      pcall(function() hl.dispatch(hl.dsp.window.move(" +
-    "{ workspace = " + luaString(target) + ", window = windows[i], follow = false })) end)",
+    "      pcall(function()",
+    "        if workspace_key(windows[i].workspace) == target or not comes_out(windows[i]) then return end",
+    "        hl.dispatch(hl.dsp.window.move({ workspace = target, window = windows[i], follow = false }))",
+    "      end)",
     "    end",
     "  end",
     "end",
@@ -4343,29 +4540,14 @@ function gatherAppLua(match, workspaceId) {
   ].join("\n")
 }
 
+// The windows of an app leave the tab group that the user made. The runtime does
+// this itself for an app that loses its tabs in the document.
 function ungroupAppLua(match, workspaceId) {
   var target = workspaceKey(workspaceId)
   var classes = slotKeys(match)
-  if (target === null || classes.length !== 1) return ""
-  return [
-    LUA_WORKSPACE_KEY,
-    "local seen = {}",
-    "for _, win in ipairs(hl.get_windows({ class = " + luaString(classes[0]) + " })) do",
-    "  local key = workspace_key(win.workspace)",
-    "  local group = win.group",
-    "  if key == " + luaString(target) + " and group then",
-    "    local mixed, done = false, false",
-    "    for _, old in ipairs(seen) do if old == group then done = true end end",
-    "    for _, member in ipairs(group.members) do",
-    "      if member.class ~= " + luaString(classes[0]) + " then mixed = true end",
-    "    end",
-    "    if not mixed and not done then",
-    "      seen[#seen + 1] = group",
-    "      hl.dispatch(hl.dsp.group.toggle({ window = win }))",
-    "    end",
-    "  end",
-    "end"
-  ].join("\n")
+  if (target === null || classes.length === 0) return ""
+  return "local W = _G.__omarchy_wsl\nif W and W.leave_tabs then W.leave_tabs(" + luaString(target) + ", { " +
+    classes.map(function(name) { return "[" + luaString(name) + "] = true" }).join(", ") + " }) end"
 }
 
 // ------------------------------------------------- swapping workspace numbers
@@ -4505,7 +4687,7 @@ function swapWorkspacesLua(a, b) {
     // What the runtime knows by number trades places too. A reset can come
     // before the next sync, and it has to find the claim.
     "local W = _G.__omarchy_wsl or {}",
-    'for _, name in ipairs({ "owned", "slots", "windows" }) do',
+    'for _, name in ipairs({ "owned", "slots", "windows", "groups", "collected" }) do',
     "  local list = W[name]",
     '  if list then list["' + from + '"], list["' + to + '"] = list["' + to + '"], list["' + from + '"] end',
     "end"
@@ -4846,6 +5028,9 @@ if (typeof module !== "undefined") {
     editedPin: editedPin,
     slotKeys: slotKeys,
     slotApps: slotApps,
+    placeTabs: placeTabs,
+    setPlaceTabs: setPlaceTabs,
+    aimedPin: aimedPin,
     swappedPins: swappedPins,
     dropDirections: dropDirections,
     captureLayout: captureLayout,

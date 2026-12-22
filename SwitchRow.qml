@@ -3,7 +3,8 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 
-// A setting with a switch. The full row takes the click.
+// A setting with a switch. The full row takes the click. Without a width, it is
+// as wide as its label needs.
 Rectangle {
   id: root
 
@@ -15,6 +16,7 @@ Rectangle {
 
   signal toggled()
 
+  implicitWidth: caption.implicitWidth + toggle.width + Style.spacing.xs * 2 + Style.spacing.lg
   implicitHeight: Style.space(26)
   radius: Style.cornerRadius
   color: hasCursor || mouse.containsMouse ? Util.alpha(foreground, 0.07) : "transparent"
@@ -27,6 +29,7 @@ Rectangle {
   Accessible.onPressAction: root.toggled()
 
   Text {
+    id: caption
     anchors.left: parent.left
     anchors.leftMargin: Style.spacing.xs
     anchors.right: toggle.left

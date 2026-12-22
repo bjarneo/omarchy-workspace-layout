@@ -25,6 +25,8 @@ Column {
   property var missing: []
   property int reviews: 0
   property int pinned: 0
+  // Model.placeTabs for the selected place.
+  property var tabs: ({ apps: [], on: false })
   property bool autostart: false
   property bool follow: false
   property color foreground: Commons.Color.popups.text
@@ -39,6 +41,7 @@ Column {
   signal released(string match)
   signal catchReleased(string match)
   signal openRequested()
+  signal tabsToggled()
   signal autostartToggled()
   signal followToggled()
   signal saved(string original, string match, string workspace, string slots, string command, string name, string group)
@@ -70,18 +73,21 @@ Column {
   property string cursorZone: ""
   property int cursorIndex: -1
   readonly property var zones: [
+    { key: "tabs", count: tabsSwitch.visible ? 1 : 0, columns: 1 },
     { key: "target", count: target.visible ? target.options.length : 0, columns: 2 },
     { key: "search", count: 2, columns: 2, entry: 0 },
     { key: "apps", count: items.length, columns: 1 },
     { key: "launch", count: launchStops.length, columns: 1 }
   ]
   function itemAt(zone, index) {
+    if (zone === "tabs") return tabsSwitch
     if (zone === "target") return target.itemAt(index)
     if (zone === "search") return index === 0 ? search : customButton
     return zone === "apps" ? appRepeater.itemAt(index) : launchStops[index]
   }
   function activate(zone, index) {
-    if (zone === "target") targetPicked(index === 1)
+    if (zone === "tabs") tabsToggled()
+    else if (zone === "target") targetPicked(index === 1)
     else if (zone === "search") index === 0 ? focusSearch() : editRequested("")
     else if (zone === "apps") pick(items[index])
     else if (launchStops[index] === openButton) openRequested()
@@ -104,9 +110,9 @@ Column {
   }
 
   function placeText(item) {
-    if (item.group > 0) return item.group + (item.group === 1 ? " tab" : " tabs")
-    if (item.slots.length === 0) return "any place"
-    return (item.slots.length === 1 ? "place " : "places ") + item.slots.join(", ")
+    var tabs = item.group > 0 ? ", " + item.group + (item.group === 1 ? " tab" : " tabs") : ""
+    if (item.slots.length === 0) return "any place" + tabs
+    return (item.slots.length === 1 ? "place " : "places ") + item.slots.join(", ") + tabs
   }
 
   function stateText(item) {
@@ -119,9 +125,31 @@ Column {
 
   spacing: Style.spacing.md
 
-  PanelSectionHeader {
-    foreground: root.foreground
-    text: root.place > 0 ? "Apps for place " + root.place : "Apps on workspace " + root.workspaceLabel
+  Item {
+    width: parent.width
+    height: header.implicitHeight
+
+    PanelSectionHeader {
+      id: header
+      anchors.left: parent.left
+      foreground: root.foreground
+      text: root.place > 0 ? "Apps for place " + root.place : "Apps on workspace " + root.workspaceLabel
+    }
+
+    SwitchRow {
+      id: tabsSwitch
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      width: implicitWidth
+      visible: root.tabs.apps.length > 0
+      label: "Open as tabs"
+      checked: root.tabs.on
+      foreground: root.foreground
+      accent: root.accent
+      hasCursor: root.cursorZone === "tabs"
+      Accessible.name: "Open the apps of place " + root.place + " as tabs"
+      onToggled: root.tabsToggled()
+    }
   }
 
   // An app can belong to this workspace and this place, or the layout can keep
@@ -317,6 +345,7 @@ Column {
           : "An older version saved the commands of " + root.reviews + " apps. Review them before they can start."
       }
       if (root.found.hidden > 0) return root.found.hidden + " more. Type more letters."
+      if (root.tabs.on) return "Each app that you add to this place is one more tab. Click it again to take it out."
       if (root.place > 0) return "An app can have more than one place. Click it again to take a place back."
       return root.items.length === 0 ? "An app that you add always opens on this workspace." : ""
     }

@@ -86,14 +86,15 @@ test("a tabbed layout has one place, and no shape to edit", () => {
   assert.deepEqual(Model.dropDirections(layout, 1), {})
 })
 
-// Groups expose read-only properties in Hyprland. Adding a grouped window merges
-// its entire source group and changes the current tab, just as the compositor does.
-function tabbedPrelude() {
+// Hyprland as the tab groups see it. Its groups have read-only fields. A window
+// that joins a group brings its old group along and goes to the front. A layout
+// rule works only after the file that set it is done, which `settle` stands for.
+function tabsPrelude() {
   return `${lua_prelude()}
-local windows, workspaces, callbacks, timers = {}, {}, {}, {}
+local windows, workspaces, callbacks, timers, rules = {}, {}, {}, {}, {}
 local focused, additions = nil, 0
 local function window(class, ws, floating)
-  local win = { class = class, workspace = ws, mapped = true, floating = floating }
+  local win = { class = class, workspace = ws, mapped = true, floating = floating, address = "0x1", stable_id = #windows + 1 }
   windows[#windows + 1] = win
   return win
 end
@@ -109,8 +110,18 @@ local function group(members, locked, denied)
       data.current = member
       additions = additions + 1
     end
+    -- A window behind another tab has no focus.
+    if focused and focused.group == self and data.current ~= focused then focused = nil end
     -- Membership changes can re-enter a layout callback.
-    if _G.__omarchy_wsl then _G.__omarchy_wsl.schedule_tabbed() end
+    if _G.__omarchy_wsl then _G.__omarchy_wsl.schedule_tabs() end
+  end
+  data.remove = function(self, win)
+    for i, member in ipairs(data.members) do
+      if member == win then table.remove(data.members, i) break end
+    end
+    win.group = nil
+    if data.current == win then data.current = data.members[1] end
+    if _G.__omarchy_wsl then _G.__omarchy_wsl.schedule_tabs() end
   end
   g = setmetatable({}, { __index = data, __newindex = function() error("read-only group") end })
   for _, win in ipairs(members) do win.group = g end
@@ -119,12 +130,23 @@ end
 hl.get_workspace = function(key) return workspaces[key] end
 hl.get_windows = function() return windows end
 hl.get_active_window = function() return focused end
+hl.get_config = function() return "dwindle" end
+hl.workspace_rule = function(rule) rules[rule.workspace] = rule.layout return {} end
 hl.dsp.group = {
-  toggle = function(args) return function() group({ args.window }) end end,
+  toggle = function(args) return function()
+    local old = args.window.group
+    if not old then group({ args.window }) return end
+    for _, member in ipairs(old.members) do member.group = nil end
+  end end,
   active = function(args) return function()
     getmetatable(args.window.group).__index.current = args.window.group.members[args.index]
   end end
 }
+-- A focus moves the pointer to the middle of the window.
+local pointer = { x = 10, y = 20 }
+hl.get_cursor_pos = function() return { x = pointer.x, y = pointer.y } end
+hl.dsp.focus = function(args) return function() focused, pointer = args.window, { x = 500, y = 500 } end end
+hl.dsp.cursor = { move = function(at) return function() pointer = { x = at.x, y = at.y } end end }
 hl.dispatch = function(action) action() end
 hl.timer = function(callback)
   timers[#timers + 1] = callback
@@ -134,97 +156,427 @@ hl.on = function(event, callback)
   callbacks[event] = callback
   return { remove = function() callbacks[event] = nil end }
 end
-local function flush()
+local function settle()
+  for ws, layout in pairs(rules) do if workspaces[ws] then workspaces[ws].tiled_layout = layout end end
   local pending = timers
   timers = {}
   for _, callback in ipairs(pending) do callback() end
 end
-local tabbed = { id = 5, name = "5", tiled_layout = "lua:omarchy-wsl-tabbed" }
+local mail5 = { id = 5, name = "5", tiled_layout = "dwindle" }
 local normal = { id = 2, name = "2", tiled_layout = "dwindle" }
-workspaces["5"], workspaces["2"] = tabbed, normal
+workspaces["5"], workspaces["2"] = mail5, normal
 ${Model.LUA_RUNTIME}
 ${Model.layoutSpecLua({ id: "tabbed", kind: "tabbed" })}
+${Model.layoutSpecLua({ id: "even", weights: [50, 50] })}
+local TABBED, EVEN = "lua:omarchy-wsl-tabbed", "lua:omarchy-wsl-even"
 `
 }
 
-test("a tabbed workspace merges different apps and groups, preserves focus and leaves exceptions alone",
+test("a tabbed workspace puts all apps and groups in one tab group, and leaves exceptions alone",
   { skip: !luaAvailable }, () => {
-    runLua(`${tabbedPrelude()}
-local a, b = window("mail", tabbed), window("browser", tabbed)
-local c, d = window("editor", tabbed), window("terminal", tabbed)
+    runLua(`${tabsPrelude()}
+local a, b = window("mail", mail5), window("browser", mail5)
+local c, d = window("editor", mail5), window("terminal", mail5)
 local first = group({ a, b })
 group({ c, d })
-local dialog = window("dialog", tabbed, true)
-local barred = window("barred", tabbed)
+local dialog = window("dialog", mail5, true)
+local barred = window("barred", mail5)
 barred.barred = true
-local later = window("later", tabbed)
+local later = window("later", mail5)
 local elsewhere = window("mail", normal)
-local locked = window("locked", tabbed)
+local locked = window("locked", mail5)
 local protected = group({ locked }, true)
-local denied = window("denied", tabbed)
+local denied = window("denied", mail5)
 group({ denied }, false, true)
 focused = b
-W.set_group("5", "mail")
-W.restore_groups()
+W.set_workspace("5", TABBED)
+W.set_group("5", "mail", "mail")
+W.start_groups()
+assert(not later.group, "the layout does not run yet")
+settle()
 assert(a.group == first and b.group == first and c.group == first and d.group == first)
 assert(#first.members == 5 and later.group == first and not barred.group)
-assert(first.current == b and focused == b)
+assert(first.current == b and focused == b, "the tab in front stays in front")
+assert(pointer.x == 10 and pointer.y == 20, "the pointer stays where it is")
 assert(not dialog.group and not elsewhere.group and locked.group == protected)
 assert(denied.group ~= first)
-assert(#timers == 0, "grouping must not schedule itself recursively")
+assert(#timers == 0, "grouping must not schedule itself")
 local before = additions
 W.restore_groups()
-assert(additions == before, "reapplying must be idempotent")
+settle()
+assert(additions == before, "a second pass changes nothing")
 `)
   })
 
-test("tabbed reconciliation is deferred, follows opens and moves, and stops when the layout changes",
+test("a tabbed workspace collects windows that open or arrive, and stops with the layout",
   { skip: !luaAvailable }, () => {
-    runLua(`${tabbedPrelude()}
-local a = window("mail", tabbed)
+    runLua(`${tabsPrelude()}
+local a = window("mail", mail5)
 focused = a
+W.set_workspace("5", TABBED)
 W.start_groups()
+settle()
 assert(a.group and #a.group.members == 1)
-local b = window("browser", tabbed)
+local b = window("browser", mail5)
 callbacks["window.open"](b)
 callbacks["window.class"](b)
 assert(not b.group and #timers == 1)
-flush()
+settle()
 assert(b.group == a.group and a.group.current == a)
 local c = window("editor", normal)
-c.workspace = tabbed
+c.workspace = mail5
 callbacks["window.move_to_workspace"](c)
-flush()
+settle()
 assert(c.group == a.group)
-tabbed.tiled_layout = "dwindle"
-local d = window("terminal", tabbed)
+-- Super+L gave the workspace another layout. The plugin does not know yet.
+rules["5"] = "scrolling"
+settle()
+local d = window("terminal", mail5)
 callbacks["window.open"](d)
-flush()
-assert(not d.group, "leaving Tabbed stops automatic grouping")
-assert(#a.group.members == 3, "switching layouts preserves existing groups")
--- A pending callback resolves the current layout rather than a stale assignment.
-tabbed.tiled_layout = "lua:omarchy-wsl-tabbed"
-callbacks["window.open"](d)
-tabbed.tiled_layout = "dwindle"
-flush()
-assert(not d.group)
-W.start_groups()
-assert(callbacks["window.open"] and callbacks["window.move_to_workspace"])
+settle()
+assert(not d.group and #a.group.members == 3)
 `)
   })
 
-test("tabbed layouts reconcile named workspaces without taking background focus",
-  { skip: !luaAvailable }, () => {
-    runLua(`${tabbedPrelude()}
-local named = { id = -1337, name = "chat", tiled_layout = "lua:omarchy-wsl-tabbed" }
+test("a window that the user takes out of the tabs stays out", { skip: !luaAvailable }, () => {
+  runLua(`${tabsPrelude()}
+local a, b, c = window("mail", mail5), window("browser", mail5), window("editor", mail5)
+W.set_workspace("5", TABBED)
+W.start_groups()
+settle()
+a.group:remove(b)
+settle()
+assert(not b.group and a.group == c.group, "it can go to another workspace alone now")
+-- It floats for a while. Then it is a new window for the layout.
+b.floating = true
+W.schedule_tabs()
+settle()
+b.floating = false
+W.schedule_tabs()
+settle()
+assert(b.group == a.group)
+a.group:remove(b)
+b.workspace = normal
+W.schedule_tabs()
+settle()
+b.workspace = mail5
+W.schedule_tabs()
+settle()
+assert(b.group == a.group, "a window that comes back is a tab again")
+`)
+})
+
+test("Super+G takes all tabs apart, and brings them back", { skip: !luaAvailable }, () => {
+  runLua(`${tabsPrelude()}
+local a, b, c = window("mail", mail5), window("browser", mail5), window("editor", mail5)
+W.set_workspace("5", TABBED)
+W.start_groups()
+settle()
+local function super_g(win)
+  hl.dispatch(hl.dsp.group.toggle({ window = win }))
+  W.schedule_tabs()
+  settle()
+end
+super_g(a)
+assert(not a.group and not b.group and not c.group)
+local d = window("terminal", mail5)
+callbacks["window.open"](d)
+settle()
+assert(not d.group, "a new window does not bring the tabs back")
+focused = b
+super_g(b)
+assert(a.group == b.group and c.group == b.group and d.group == b.group and #b.group.members == 4)
+assert(b.group.current == b)
+`)
+})
+
+test("another layout shows the windows of a tabbed workspace side by side", { skip: !luaAvailable }, () => {
+  runLua(`${tabsPrelude()}
+local a, b, c = window("mail", mail5), window("browser", mail5), window("mail", mail5)
+local other = window("mail", normal)
+local kept = group({ other })
+local locked = window("locked", mail5)
+local protected = group({ locked }, true)
+W.set_workspace("5", TABBED)
+W.start_groups()
+settle()
+assert(a.group and a.group == b.group)
+
+-- The same layout again, as after each other change of the document.
+W.set_workspace("5", TABBED)
+assert(a.group and a.group == b.group)
+
+-- An app that has tabs of its own gets them back.
+W.set_group("5", "mail", "mail")
+W.set_workspace("5", EVEN)
+assert(not a.group and not b.group and locked.group == protected and other.group == kept)
+W.start_groups()
+settle()
+assert(a.group and a.group == c.group and not b.group)
+
+-- And the way back to Omarchy.
+W.groups = {}
+W.set_workspace("5", TABBED)
+W.start_groups()
+settle()
+assert(a.group == b.group)
+W.begin_workspaces()
+W.finish_workspaces()
+assert(not a.group and not b.group and rules["5"] == "dwindle")
+`)
+})
+
+test("a tabbed named workspace in the background does not take the focus", { skip: !luaAvailable }, () => {
+  runLua(`${tabsPrelude()}
+local named = { id = -1337, name = "chat", tiled_layout = "dwindle" }
 workspaces["name:chat"] = named
 local a, b = window("mail", named), window("browser", named)
 focused = window("editor", normal)
-W.restore_groups()
+W.set_workspace("name:chat", TABBED)
+W.start_groups()
+settle()
 assert(a.group == b.group and #a.group.members == 2)
-assert(focused.workspace == normal)
+assert(a.group.current == a and focused.workspace == normal and not focused.group)
 `)
-  })
+})
+
+const sharedPins = {
+  browser: { workspace: 5, slots: [2], group: 1 },
+  "^(notes|org.notes)$": { workspace: 5, slots: [2], group: 1 },
+  foot: { workspace: 5, slots: [], group: 3 },
+  mail: { workspace: 5, slots: [1] },
+  calc: { workspace: 5, slots: [] },
+  elsewhere: { workspace: 2, slots: [2] }
+}
+
+// The lines that the generator writes for these pins, from a full file.
+function tabLines(pins) {
+  const config = Model.normalizeConfig({ profiles: [{ name: "default", pins }] })
+  return Model.generateLua(config, []).split("\n").filter((line) => /^W\.set_(group|slot)\(/.test(line)).join("\n")
+}
+
+test("apps with tabs in the same place share one tab group", { skip: !luaAvailable }, () => {
+  assert.deepEqual(tabLines(sharedPins).split("\n").filter((line) => line.startsWith("W.set_group(")).sort(), [
+    'W.set_group("5", "browser", 2)', 'W.set_group("5", "calc", false)', 'W.set_group("5", "foot", "foot")',
+    'W.set_group("5", "mail", false)', 'W.set_group("5", "notes", 2)', 'W.set_group("5", "org.notes", 2)'
+  ], "a workspace without tabs needs no line")
+
+  runLua(`${tabsPrelude()}
+${tabLines(sharedPins)}
+local browser, mail = window("browser", mail5), window("mail", mail5)
+W.start_groups()
+assert(browser.group and not mail.group)
+local notes = window("org.notes", mail5)
+callbacks["window.open"](notes)
+assert(notes.group == browser.group and browser.group.current == browser)
+local foot = window("foot", mail5)
+callbacks["window.open"](foot)
+assert(foot.group and foot.group ~= browser.group)
+
+-- The same app on a workspace without tabs, and then moved here by the user.
+local other = window("notes", normal)
+callbacks["window.open"](other)
+assert(not other.group)
+other.workspace = mail5
+callbacks["window.move_to_workspace"](other, mail5)
+assert(other.group == browser.group)
+
+-- The user puts an app of other tabs in the group, so it takes no more windows.
+browser.group:add(foot)
+local second = window("browser", mail5)
+callbacks["window.open"](second)
+assert(second.group and second.group ~= browser.group)
+`)
+})
+
+test("a window that Hyprland opens in the focused group goes to its own place", { skip: !luaAvailable }, () => {
+  runLua(`${tabsPrelude()}
+${tabLines(sharedPins)}
+local browser, notes = window("browser", mail5), window("notes", mail5)
+W.start_groups()
+local tabs = browser.group
+assert(tabs == notes.group)
+-- What group.auto_group of Hyprland does, before the event.
+local function open(class)
+  local win = window(class, mail5)
+  tabs:add(win)
+  focused = win
+  callbacks["window.open"](win)
+  return win
+end
+assert(not open("mail").group, "it has another place")
+assert(not open("calc").group, "it has any place, and no tabs")
+local foot = open("foot")
+assert(foot.group and foot.group ~= tabs, "it has tabs of its own")
+local second = open("browser")
+assert(second.group == tabs and tabs.current == second)
+
+-- An app that the document does not know follows Hyprland.
+local guest = open("guest")
+assert(guest.group == tabs)
+focused = nil
+local third = window("browser", mail5)
+callbacks["window.open"](third)
+assert(third.group == tabs and tabs.current == guest, "a guest does not close the tabs")
+
+-- The user made this group. Only its new window has a place.
+local free = window("free", mail5)
+local own = group({ free, window("mail", mail5) })
+W.restore_groups()
+assert(#own.members == 2)
+`)
+})
+
+test("an app that loses its tabs in the document leaves the group", { skip: !luaAvailable }, () => {
+  const { browser, ...rest } = sharedPins
+  const load = (pins) => `do
+${Model.LUA_RUNTIME}
+${tabLines(pins)}
+W.start_groups()
+end
+`
+  const moved = (pin) => load({ ...rest, browser: { workspace: 5, ...pin } })
+  runLua(`${tabsPrelude()}
+local browser, notes, more = window("browser", mail5), window("notes", mail5), window("notes", mail5)
+${load(sharedPins)}
+assert(browser.group == notes.group and notes.group == more.group)
+local tabs = browser.group
+${moved({ slots: [2] })}
+assert(not browser.group and notes.group == tabs and #tabs.members == 2)
+${load(sharedPins)}
+assert(browser.group == tabs)
+${moved({ slots: [3], group: 1 })}
+assert(browser.group and browser.group ~= tabs, "it has tabs in another place")
+${load(sharedPins)}
+assert(browser.group == notes.group and #browser.group.members == 3)
+${load(rest)}
+assert(not browser.group, "it left the workspace")
+
+-- All apps of the place move together, so nothing leaves.
+${load(sharedPins)}
+tabs = browser.group
+${load({ ...rest, browser: { workspace: 5, slots: [3], group: 1 }, "^(notes|org.notes)$": { workspace: 5, slots: [3], group: 1 } })}
+assert(browser.group == tabs and #tabs.members == 3)
+${load({})}
+assert(not browser.group and not notes.group and not more.group)
+`)
+})
+
+test("a tab group keeps its place when another tab comes to the front", { skip: !luaAvailable }, () => {
+  runLua(`${tabsPrelude()}
+${tabLines(sharedPins)}
+local guest, mail = window("guest", mail5), window("mail", mail5)
+local browser, first = window("browser", mail5), window("first", mail5)
+group({ guest, mail, browser })
+for _, front in ipairs({ guest, mail, browser }) do
+  local pick = W.assign({ { window = first }, { window = front } }, 2)
+  assert(pick[1] == 1 and pick[2] == 2, "the place of the app with tabs")
+end
+local own = group({ window("guest", mail5), window("mail", mail5) })
+local pick = W.assign({ { window = first }, { window = own.members[1] } }, 2)
+assert(pick[1] == 2 and pick[2] == 1, "the place of the first app that has one")
+`)
+})
+
+test("an app leaves the tabs of other apps before it goes to another workspace", { skip: !luaAvailable }, () => {
+  runLua(`${tabsPrelude()}
+hl.dsp.window.move = function(args) return function()
+  for _, member in ipairs(args.window.group and args.window.group.members or { args.window }) do
+    member.workspace = workspaces[args.workspace]
+  end
+end end
+hl.get_windows = function(query)
+  local out = {}
+  for _, win in ipairs(windows) do
+    if not query or win.class == query.class then out[#out + 1] = win end
+  end
+  return out
+end
+local a, b, c = window("browser", mail5), window("notes", mail5), window("notes", mail5)
+W.set_workspace("5", TABBED)
+W.start_groups()
+settle()
+do ${Model.gatherAppLua("notes", 2)} end
+assert(a.workspace == mail5 and b.workspace == normal and c.workspace == normal)
+assert(not b.group and not c.group and #a.group.members == 1)
+
+-- Its own tabs go along, and a locked group stays.
+group({ b, c })
+do ${Model.gatherAppLua("notes", 5)} end
+assert(b.workspace == mail5 and c.workspace == mail5 and b.group == c.group)
+settle()
+assert(a.group == b.group)
+getmetatable(a.group).__index.locked = true
+do ${Model.gatherAppLua("notes", 2)} end
+assert(a.workspace == mail5 and b.workspace == mail5)
+`)
+})
+
+test("an app leaves a tab group that the user made", { skip: !luaAvailable }, () => {
+  const run = (match) => `do ${Model.ungroupAppLua(match, 5)} end`
+  runLua(`${tabsPrelude()}
+local a, b, c = window("browser", mail5), window("notes", mail5), window("notes", mail5)
+local made = group({ a, b, c })
+${run("notes")}
+assert(a.group == made and not b.group and not c.group)
+${run("browser")}
+assert(not a.group)
+local locked = group({ b, c }, true)
+${run("notes")}
+assert(b.group == locked)
+W.set_workspace("5", TABBED)
+W.start_groups()
+settle()
+${run("browser")}
+assert(a.group, "all windows are tabs there")
+`)
+  assert.equal(Model.ungroupAppLua("^(note.*)$", 5), "")
+})
+
+test("the apps of a place become tabs, and separate windows again", () => {
+  const config = Model.normalizeConfig({ profiles: [{ name: "default", pins: {
+    browser: { workspace: 5, slots: [2] }, notes: { workspace: 5, slots: [2, 3] },
+    foot: { workspace: 5, slots: [1], group: 3 }, mail: { workspace: 4, slots: [2] }
+  } }] })
+  const pins = () => Model.activeProfile(config).pins
+  assert.deepEqual(Model.placeTabs(Model.pinsForWorkspace(config, 5), 2), { apps: ["browser", "notes"], on: false, count: 0 })
+  assert.deepEqual(Model.placeTabs(Model.pinsForWorkspace(config, 5), 1), { apps: ["foot"], on: true, count: 3 })
+  assert.deepEqual(Model.placeTabs(Model.pinsForWorkspace(config, 5), 4), { apps: [], on: false, count: 0 })
+
+  Model.setPlaceTabs(config, 5, 2, true)
+  assert.deepEqual([pins().browser.group, pins().notes.group, pins().notes.slots], [1, 2, [2]], "2 places are 2 windows")
+  assert.equal(pins().mail.group, undefined, "another workspace keeps its windows")
+  assert.equal(Model.placeTabs(Model.pinsForWorkspace(config, 5), 2).on, true)
+  Model.setPlaceTabs(config, 5, 2, false)
+  assert.deepEqual([pins().browser.group, pins().notes.group, pins().notes.slots], [undefined, undefined, [2]])
+
+  Model.setPlaceTabs(config, 5, 1, true)
+  assert.equal(pins().foot.group, 3, "a number of tabs stays")
+})
+
+test("a place gives an app its tabs, and takes them back", () => {
+  const config = Model.normalizeConfig({ profiles: [{ name: "default", pins: {
+    browser: { workspace: 5, slots: [2], group: 1 }, notes: { workspace: 5, slots: [2], group: 1 },
+    foot: { workspace: 5, slots: [1, 3] }, mail: { workspace: 5, slots: [4], group: 3 }
+  } }] })
+  const aim = (match, place, workspace) => {
+    const { slots, group } = Model.aimedPin(config, workspace || 5, match, place)
+    return [slots, group]
+  }
+  assert.deepEqual(aim("new", 2), [[2], 1], "one more tab")
+  assert.deepEqual(aim("new", 1), [[1], 0])
+  assert.deepEqual(aim("new", 0), [[], 0])
+  assert.deepEqual(aim("foot", 4), [[4], 1], "tabs are in one place")
+  assert.deepEqual(aim("foot", 5), [[1, 3, 5], 0])
+  assert.deepEqual(aim("foot", 3), [[1], 0])
+  assert.deepEqual(aim("browser", 1), [[1], 0], "a window again")
+  assert.deepEqual(aim("browser", 2), [[], 0])
+  assert.deepEqual(aim("mail", 1), [[1], 3], "a number of tabs stays")
+  assert.deepEqual(aim("mail", 4), [[], 3])
+  // To another workspace, where place 2 has no tabs.
+  assert.deepEqual(aim("browser", 0, 6), [[2], 0])
+  assert.deepEqual(aim("foot", 0, 6), [[1, 3], 0])
+})
 
 // --------------------------------------------------------------- weights
 
@@ -1170,7 +1522,7 @@ test("named workspace keys flow through pins, autostart, commands, and state", (
   assert.match(Model.focusWorkspaceCommand('name:Dev "Tools'), /workspace = "name:Dev \\"Tools"/)
   assert.ok(!Model.terminalClassFor("nvim", "browser").includes(":"))
   assert.notEqual(Model.terminalClassFor("nvim", "foo-bar"), Model.terminalClassFor("nvim", "foobar"))
-  assert.ok(Model.gatherAppLua("firefox", "browser").includes('{ workspace = "name:browser"'))
+  assert.ok(Model.gatherAppLua("firefox", "browser").includes('local target, own = "name:browser"'))
   assert.match(Model.statusLine(config, "browser", ""), /workspace browser · Focus/)
 
   const lua = Model.generateLua(config, [{ id: -1337, name: "browser" }])
@@ -1453,7 +1805,8 @@ test("a following profile keeps background and unrelated windows silent", () => 
 
   assert.ok(lua.includes('W.set_app("firefox", "^(firefox)$", "3")'))
   assert.ok(lua.includes('workspace = ws .. " silent"'))
-  assert.doesNotMatch(lua, /background_launches|expect_background|dsp\.focus/)
+  assert.doesNotMatch(lua, /background_launches|expect_background/)
+  assert.deepEqual(lua.match(/dsp\.focus\([^)]*\)/g), ["dsp.focus({ window = focused })"], "only the window that had the focus gets it")
   assert.match(lua, /W\.follow_window = function\(\) end/)
 })
 
@@ -4289,7 +4642,7 @@ test("the Lua that reads a live workspace works without an id", { skip: !luaAvai
   ].join("\n"))
   assert.equal(runtime.trim(), "2,1 2,1 1,2")
 
-  // The one-shot that takes a tab group apart runs without the runtime.
+  // The one-shot that takes a tab group apart.
   const ungroup = runLua([
     lua_prelude(), live,
     "TOGGLED = 0",
@@ -4297,7 +4650,8 @@ test("the Lua that reads a live workspace works without an id", { skip: !luaAvai
     "hl.dispatch = function(spec) TOGGLED = TOGGLED + 1 end",
     "local group = { members = { { class = 'mail' }, { class = 'mail' } } }",
     "hl.get_windows = function() return { { class = 'mail', workspace = NAMED, group = group }, { class = 'mail', workspace = MAGIC, group = { members = {} } } } end",
-    Model.evalPayload(Model.ungroupAppLua("mail", "name:code")),
+    Model.LUA_RUNTIME,
+    Model.ungroupAppLua("mail", "name:code"),
     "print(TOGGLED)"
   ].join("\n"))
   assert.equal(ungroup.trim(), "1")
@@ -4367,7 +4721,7 @@ test("the app editor rejects invalid input instead of truncating a launch comman
     ["browser", "x".repeat(Model.MAX_COMMAND_LENGTH + 1), "", 0],
     ["browser", "browser\n--bad", "", 0], ["browser", "browser", "9", 0],
     ["browser", "browser", "one", 0], ["browser", "browser", "1", 1.5],
-    ["^(browser|editor)$", "browser", "1", 2]
+    ["^browser.*$", "browser", "1", 2]
   ]) assert.notEqual(Model.pinEditorError(config, "", match, command, slots, group), "")
 })
 
@@ -4537,13 +4891,20 @@ test("capture and canvas count a group once while launch counts keep its members
   assert.equal(Model.tiledTargets(clients)[0].window.address, "0xc")
 })
 
-test("mixed groups keep one place without a false per-app group claim", () => {
+test("a captured group of different apps comes back as tabs of one place", () => {
   const clients = groupedClients()
   clients[0].class = "browser"
   const capture = Model.captureClients(clients, 2)
   assert.equal(Model.totalCells(capture.layout.cells), 1)
-  assert.deepEqual(capture.groups, {})
   assert.deepEqual(capture.pins, { browser: [1], mail: [1] })
+  assert.deepEqual(capture.groups, { browser: 1, mail: 3 })
+
+  // An app that also has a window outside the group has 2 places, and a tab
+  // group has 1. So this app stays separate.
+  clients.forEach((client) => { client.at = [0, 0]; client.size = [500, 800] })
+  clients.push({ address: "0xe", grouped: [], class: "browser", workspace: { id: 2, name: "2" },
+    at: [500, 0], size: [500, 800], mapped: true, floating: false, hidden: false })
+  assert.deepEqual(Model.captureClients(clients, 2).groups, { mail: 3 })
 })
 
 test("a grouped pin restores its member count and ignores floating dialogs", () => {

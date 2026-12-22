@@ -382,6 +382,10 @@ Panel {
   property var pinnedHere: []
   property var caughtHere: []
   property var slotApps: []
+  // The apps of the selected place, and whether they share it as tabs. With the
+  // tabbed layout, all windows do, so there is nothing to choose.
+  readonly property var placeTabs: selectedSlot > 0 && !catching && selectedLayout && selectedLayout.kind !== "tabbed"
+    ? Model.placeTabs(pinnedHere, selectedSlot) : ({ apps: [], on: false })
   property var appRows: ({ rows: [], hidden: 0 })
   property var caughtRows: []
   property int reviewCount: 0
@@ -1280,23 +1284,8 @@ Panel {
     var label = Model.normalizeAppMatch(name)
     if (label === clean) label = null
     store.mutate(function(draft) {
-      var target = Model.findProfile(draft, draft.activeProfile)
-      if (!target) return
-      if (!target.pins) target.pins = ({})
-      var previous = target.pins[clean]
-      // A pin moving between workspaces keeps the slots it was given: an app
-      // that belongs on the right belongs on the right here too.
-      var next = (previous && previous.slots instanceof Array) ? previous.slots.slice() : []
-      if (slot > 0) {
-        // An app is not one window. Aiming at a second tile gives it a second
-        // place — two terminals can hold the left and right thirds — and
-        // clicking a tile it already holds takes that one back.
-        var at = next.indexOf(slot)
-        if (previous && previous.group) next = at === -1 ? [slot] : []
-        else if (at === -1) next.push(slot)
-        else next.splice(at, 1)
-      }
-      root.writePin(draft, clean, { workspace: workspace, slots: next, name: label || "" })
+      var next = Model.aimedPin(draft, workspace, clean, slot)
+      root.writePin(draft, clean, { workspace: workspace, slots: next.slots, group: next.group, name: label || "" })
     })
     apps.clearSearch()
     refreshAppState()
@@ -1305,6 +1294,17 @@ Panel {
     // ones already running. Only on the click that made the pin — a plain
     // sync must never yank a window the user has since moved on purpose.
     sync.gather(clean, workspace)
+  }
+
+  // The apps of the selected place share one tab group, or get their own windows
+  // back. The runtime moves the open windows.
+  function togglePlaceTabs() {
+    var workspace = String(selectedWorkspace)
+    var slot = selectedSlot
+    var on = !placeTabs.on
+    store.mutate(function(draft) { Model.setPlaceTabs(draft, workspace, slot, on) })
+    refreshAppState()
+    sync.sync()
   }
 
   function unpinApp(match) {
@@ -1337,15 +1337,12 @@ Panel {
   // it. Only then does a launch run the text.
   function saveAppPin(original, match, workspace, slots, command, name, group, confirmed) {
     if (!editable) return false
-    var previous = Model.activeProfile(config).pins[original]
-    var wasGrouped = previous && previous.group > 0
     var next = Model.editedPin(config, original, match, workspace, slots, command, name, group, confirmed)
     if (!next || !store.save(next)) return false
     apps.editor.opened = false
     refreshAppState()
     sync.sync()
     sync.gather(match, workspace)
-    if (wasGrouped && Number(group) === 0) sync.ungroup(match, workspace)
     return true
   }
 
@@ -2335,7 +2332,8 @@ Panel {
         return "Cannot save the app pin"
       }
       if (Number(count) === 0 && !pin.group) sync.ungroup(match, id)
-      return match + (Number(count) > 0 ? " restores " + count + " windows as tabs" : " uses separate windows")
+      if (Number(count) === 0) return match + " uses separate windows"
+      return match + " opens " + (Number(count) === 1 ? "1 window as a tab" : Number(count) + " windows as tabs")
     }
   }
 
@@ -2662,6 +2660,7 @@ Panel {
               selectedSlot: root.selectedSlot
               cursorPlace: root.cursorZone === "places" ? canvas.reading[root.cursorIndex] || 0 : 0
               slotApps: root.slotApps
+              slotTabs: root.slotApps.map(function(apps, index) { return Model.placeTabs(root.pinnedHere, index + 1).count })
               foreground: root.fg
               accent: root.accent
               aspect: root.screenAspect
@@ -2758,6 +2757,7 @@ Panel {
             missing: root.missingApps
             reviews: root.reviewCount
             pinned: root.pinnedHere.length
+            tabs: root.placeTabs
             autostart: root.autostartHere
             follow: root.followLaunches
             editor.workspaceDisplay: root.displayWorkspaceLabel(editor.workspace, false)
@@ -2774,6 +2774,7 @@ Panel {
             onReleased: function(match) { root.unpinApp(match) }
             onCatchReleased: function(match) { root.setCatch(root.selectedLayoutId, match, []) }
             onOpenRequested: root.requestLaunch(String(root.selectedWorkspace), root.followLaunches)
+            onTabsToggled: root.togglePlaceTabs()
             onAutostartToggled: root.toggleAutostart(root.selectedWorkspace)
             onFollowToggled: root.toggleFollowLaunch()
             onSaved: function(original, match, workspace, slots, command, name, group) {
