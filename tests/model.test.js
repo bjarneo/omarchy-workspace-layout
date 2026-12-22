@@ -4963,6 +4963,25 @@ assert(#swaps == 0, "a workspace without a record, and a window that is gone")
 `)
 })
 
+test("a place on the canvas shows only the apps that it has room for", () => {
+  const apps = ["Chromium", "Write", "Mail", "Foot"]
+  assert.deepEqual(Model.placeLines([], 4), [])
+  assert.deepEqual(Model.placeLines(apps, 0), [])
+  assert.deepEqual(Model.placeLines(apps, -1), [])
+  assert.deepEqual(Model.placeLines(["Chromium"], 1), ["Chromium"])
+  assert.deepEqual(Model.placeLines(apps, 1), ["Chromium +3"])
+  assert.deepEqual(Model.placeLines(apps.slice(0, 2), 2), ["Chromium", "Write"])
+  assert.deepEqual(Model.placeLines(apps, 2), ["Chromium", "+3"])
+  assert.deepEqual(Model.placeLines(apps, 3), ["Chromium", "Write", "+2"])
+  assert.deepEqual(Model.placeLines(apps, 9), ["Chromium", "Write", "+2"])
+  for (let count = 0; count < 6; count++) {
+    for (let room = -1; room < 6; room++) {
+      const list = Array.from({ length: count }, (_, i) => "app" + i)
+      assert.ok(Model.placeLines(list, room).length <= Math.max(room, 0), `${count} apps, ${room} lines`)
+    }
+  }
+})
+
 test("capture and canvas count a group once while launch counts keep its members", () => {
   const clients = groupedClients()
   const state = Model.clientSnapshot(clients)

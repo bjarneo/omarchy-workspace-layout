@@ -51,6 +51,7 @@
 - The panel keeps the keyboard when a layout changes. Before, the text that you
   typed next went to a window.
 - A restart of the shell no longer leaves an `inotifywait` process behind.
+- The text of a flat place on the canvas no longer runs over its edge.
 - The plugin tries again when it cannot save the config file.
 
 ## Version 1.4

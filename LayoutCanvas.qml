@@ -55,6 +55,13 @@ Item {
   // cursor is cut in two and the carried apps land in the half by the edge.
   signal placeDropped(int from, int to, string edge)
 
+  // The height of one line of text in a place.
+  FontMetrics {
+    id: lineMetrics
+    font.family: Style.font.family
+    font.pixelSize: Style.font.bodySmall
+  }
+
   readonly property var spec: Model.normalizeLayout(root.layout)
   readonly property bool isRatio: spec.kind === "ratio"
   readonly property bool horizontal: spec.orientation !== "rows"
@@ -338,6 +345,13 @@ Item {
         // The full screen is one tab group with the tabbed layout. There, 3 tabs
         // stand for any number of windows.
         readonly property int tabs: root.spec.kind === "tabbed" ? 3 : Math.min(8, root.slotTabs[tile.index] || 0)
+        // A place can be only one line high. The size comes first, and then as
+        // many apps as there is room for below the header of the tabs.
+        readonly property real headerSpace: tabs > 0 ? Style.spacing.xs + Style.space(4) : 0
+        readonly property bool showsSize: root.isRatio && width > Style.space(26)
+        readonly property var appLines: width > Style.space(34)
+          ? Model.placeLines(apps, Math.floor((height - headerSpace) / (lineMetrics.height + Style.spacing.xxs)) - (showsSize ? 1 : 0))
+          : []
 
         x: modelData.x * stage.width
         y: modelData.y * stage.height
@@ -531,12 +545,13 @@ Item {
           // both "how wide" and "what goes here".
           Column {
             anchors.centerIn: parent
+            anchors.verticalCenterOffset: tile.headerSpace / 2
             width: parent.width - Style.spacing.sm * 2
             spacing: Style.spacing.xxs
 
             Text {
               anchors.horizontalCenter: parent.horizontalCenter
-              visible: root.isRatio && tile.width > Style.space(26)
+              visible: tile.showsSize
               textFormat: Text.PlainText
               text: {
                 var value = root.horizontal
@@ -550,35 +565,20 @@ Item {
               font.bold: tile.occupied
             }
 
-            // A place can hold several apps — whichever is open takes it — but
-            // a tile is a few characters tall, so the rest are counted.
             Repeater {
-              model: Math.min(tile.apps.length, 2)
+              model: tile.appLines.length
 
               Text {
                 required property int index
                 width: parent.width
                 horizontalAlignment: Text.AlignHCenter
-                visible: tile.width > Style.space(34) && tile.height > Style.space(30)
                 textFormat: Text.PlainText
-                text: tile.apps[index]
+                text: tile.appLines[index] || ""
                 color: Util.alpha(root.accent, 0.95)
                 font.family: Style.font.family
                 font.pixelSize: Style.font.caption
                 elide: Text.ElideRight
               }
-            }
-
-            Text {
-              width: parent.width
-              horizontalAlignment: Text.AlignHCenter
-              visible: tile.apps.length > 2
-                && tile.width > Style.space(34) && tile.height > Style.space(30)
-              textFormat: Text.PlainText
-              text: "+" + (tile.apps.length - 2)
-              color: Util.alpha(root.accent, 0.7)
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
             }
           }
 

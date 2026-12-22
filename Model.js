@@ -1964,6 +1964,16 @@ function staleOmarchyToggles(config, snapshot, workspaceMonitors) {
   return out
 }
 
+// The app names that a place on the canvas shows in `room` lines. It shows 2 names
+// at most, and counts the other apps.
+function placeLines(apps, room) {
+  if (room < 1 || apps.length === 0) return []
+  if (apps.length <= Math.min(room, 2)) return apps.slice()
+  if (room === 1) return [apps[0] + " +" + (apps.length - 1)]
+  var shown = Math.min(room - 1, 2)
+  return apps.slice(0, shown).concat("+" + (apps.length - shown))
+}
+
 // The pins in the active profile, as a sorted list, so the generated file is
 // stable across edits that only reorder the JSON.
 function pinEntries(config) {
@@ -5051,6 +5061,7 @@ if (typeof module !== "undefined") {
     learnedPin: learnedPin,
     carryLauncher: carryLauncher,
     pinsToReview: pinsToReview,
+    placeLines: placeLines,
     rebuiltPins: rebuiltPins,
     normalizeGroup: normalizeGroup,
     MAX_GROUP_WINDOWS: MAX_GROUP_WINDOWS,
