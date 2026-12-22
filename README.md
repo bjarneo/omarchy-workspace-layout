@@ -71,6 +71,14 @@ release the apps pinned to it, or swap it with another workspace. A swap trades
 the two numbers: windows, tiling, layout, pins and the `at login` mark all stay
 with their workspace, and swapping the same two again puts them back.
 
+**Per-monitor workspaces.** When Omarchy's per-monitor workspace blocks are active
+(`~/.local/state/omarchy/monitors/workspaces`), each monitor's bar icon and panel
+follow that monitor's own block of ten (`1`–`10`, `11`–`20`, `121`–`130`, and so
+on). The UI labels slots `1`–`10` (`0` in the strip) to match Omarchy's
+workspace bar, while layout assignments, pins, and rules are stored against the
+real Hyprland workspace numbers. On Omarchy installs without that file, the
+plugin falls back to workspaces `1`–`10`.
+
 **Named workspaces.** A workspace does not have to have a number. Plugins that
 give each monitor its own set — [omarchy-per-monitor-workspaces][pmw], say —
 create *named* workspaces instead, and so does a `workspace` rule you write by
@@ -477,7 +485,7 @@ checks the file exists first, so leaving it does no harm. Workspaces return to
   interface has no resize hook, so `SUPER` + right-drag does nothing inside these
   layouts. Drag the panel's dividers, or use `[` and `]`. Ratios set that way are
   named and saved, which the mouse gesture never was.
-- **A swap is numbers only.** Swapping trades workspace numbers 1 to 99 and
+- **A swap is numbers only.** Swapping trades numbered workspaces and
   needs Hyprland 0.56 for its `change_id` dispatcher; named workspaces cannot be
   swapped. A `persistent` rule stays with the number rather than the workspace,
   which is how Hyprland treats it. Omarchy's own Super+L files for the two

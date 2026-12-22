@@ -29,6 +29,8 @@ BarWidget {
   readonly property bool managing: panelLoader.item ? panelLoader.item.managingFocused === true : false
   readonly property string activeProfileName: panelLoader.item ? panelLoader.item.activeProfileName : ""
   readonly property int focusedWorkspaceId: panelLoader.item ? panelLoader.item.focusedWorkspaceId : 1
+  readonly property string focusedWorkspaceLabel: panelLoader.item
+    ? panelLoader.item.focusedWorkspaceLabel : String(focusedWorkspaceId)
 
   // A workspace left on a Hyprland built-in still gets a picture, drawn faint,
   // so the button never goes blank and the difference stays legible.
@@ -78,7 +80,7 @@ BarWidget {
     anchors.fill: parent
     bar: root.bar
     tooltipText: {
-      var where = "Workspace " + root.focusedWorkspaceId
+      var where = "Workspace " + root.focusedWorkspaceLabel
       var what = root.focusedLayout
         ? root.focusedLayout.name + " · " + Model.describeLayout(root.focusedLayout)
         : "Hyprland " + root.focusedLayoutId

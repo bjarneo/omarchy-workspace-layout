@@ -66,18 +66,77 @@ Panel {
   readonly property bool assigningAll: assignTarget === "all"
   readonly property bool assigningMonitor: assignTarget === "monitor"
 
+  // Omarchy per-monitor workspace blocks (connector -> block of 10), read by HyprlandSync.
+  readonly property var monitorBlocks: sync.monitorBlocks
+  readonly property bool hasMonitorBlocks: Object.keys(monitorBlocks).length > 0
+  readonly property var panelMonitor: {
+    var screen = panel.screen
+    if (!screen) return Hyprland.focusedMonitor
+    var name = String(screen.name || "")
+    var list = Hyprland.monitors ? Hyprland.monitors.values : []
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && String(list[i].name || "") === name) return list[i]
+    }
+    return typeof Hyprland.monitorFor === "function" ? Hyprland.monitorFor(screen) : null
+  }
+  readonly property string monitorName: panelMonitor ? String(panelMonitor.name || "") : screenName
+  readonly property int monitorBlock: {
+    if (monitorName !== "" && monitorBlocks[monitorName] !== undefined) return monitorBlocks[monitorName]
+    var active = panelMonitor && panelMonitor.activeWorkspace ? panelMonitor.activeWorkspace.id
+      : (!panel.screen && Hyprland.focusedWorkspace ? Hyprland.focusedWorkspace.id : 0)
+    var inferred = active > 0 ? Model.workspaceBlockOf(active) : -1
+    if (hasMonitorBlocks && inferred >= 0) return inferred
+    return 0
+  }
+  readonly property int focusedMonitorBlock: {
+    var name = Hyprland.focusedMonitor ? String(Hyprland.focusedMonitor.name || "") : ""
+    if (name !== "" && monitorBlocks[name] !== undefined) return monitorBlocks[name]
+    var active = Hyprland.focusedWorkspace ? Hyprland.focusedWorkspace.id : 0
+    var inferred = active > 0 ? Model.workspaceBlockOf(active) : -1
+    if (hasMonitorBlocks && inferred >= 0) return inferred
+    return 0
+  }
+
+  function displayWorkspaceLabel(workspace, compact, ownBlock) {
+    return Model.workspaceDisplayLabel(workspace, {
+      perMonitor: hasMonitorBlocks,
+      compact: compact === true,
+      ownBlock: hasMonitorBlocks ? (ownBlock !== undefined ? ownBlock : monitorBlock) : null
+    })
+  }
+
+  function formatElsewhereWorkspace(workspace) {
+    var key = Model.workspaceKey(workspace)
+    if (key === null) return String(workspace || "")
+    var mon = workspaceMonitors[key] || ""
+    var ownerBlock = mon !== "" && monitorBlocks[mon] !== undefined ? monitorBlocks[mon] : null
+    var label = displayWorkspaceLabel(key, false, ownerBlock)
+    if (hasMonitorBlocks && mon !== "" && monitorName !== "" && mon !== monitorName) {
+      return label + " (" + mon + ")"
+    }
+    return label
+  }
+
+  function focusCommandFor(workspace, monName, block) {
+    return Model.focusWorkspaceCommand(workspace, {
+      perMonitor: hasMonitorBlocks,
+      monitorName: monName !== undefined ? monName : monitorName,
+      block: block !== undefined ? block : monitorBlock
+    })
+  }
+
   // Which monitor each workspace is on, and the one behind the workspace being
   // edited. A monitor default is a property of where a workspace is, so this
   // comes from Hyprland rather than from the document.
   readonly property var workspaceMonitors: {
-    var out = ({})
+    var live = ({})
     var values = Hyprland.workspaces ? Hyprland.workspaces.values : []
     for (var i = 0; i < values.length; i++) {
       var monitor = values[i].monitor
       var key = Model.workspaceKey(values[i])
-      if (key !== null && monitor) out[key] = String(monitor.name || "")
+      if (key !== null && monitor) live[key] = String(monitor.name || "")
     }
-    return out
+    return Model.mergeMonitorBlockOwners(live, monitorBlocks)
   }
 
   readonly property string selectedMonitor: workspaceMonitors[String(selectedWorkspace)] || ""
@@ -137,7 +196,7 @@ Panel {
       if (entries.length > 0) out.push({ key: "clearapps", label: "Clear this workspace's apps" })
       var targets = swapTargets(menuWorkspace)
       for (var t = 0; t < targets.length; t++) {
-        out.push({ key: "swap:" + targets[t], label: "Swap with workspace " + targets[t] })
+        out.push({ key: "swap:" + targets[t], label: "Swap with workspace " + root.displayWorkspaceLabel(targets[t], false) })
       }
       return out
     }
@@ -338,9 +397,17 @@ Panel {
   }
 
   // Exposed to the bar widget so its icon can be a picture of the layout the
-  // focused workspace is running.
-  readonly property string focusedWorkspaceKey: Model.workspaceKey(Hyprland.focusedWorkspace || 1)
-  readonly property int focusedWorkspaceId: Hyprland.focusedWorkspace ? Hyprland.focusedWorkspace.id : 1
+  // monitor's active workspace is running.
+  readonly property var activeMonitorWorkspace: panel.screen
+    ? (panelMonitor ? panelMonitor.activeWorkspace : null)
+    : Hyprland.focusedWorkspace
+  readonly property string focusedWorkspaceKey: Model.workspaceKey(activeMonitorWorkspace)
+    || (hasMonitorBlocks ? String(monitorBlock * Model.MONITOR_SLOTS + 1) : "1")
+  readonly property int focusedWorkspaceId: activeMonitorWorkspace ? activeMonitorWorkspace.id
+    : (hasMonitorBlocks ? monitorBlock * Model.MONITOR_SLOTS + 1 : 1)
+  readonly property string focusedWorkspaceLabel: displayWorkspaceLabel(focusedWorkspaceKey, false)
+  readonly property string globalFocusedWorkspaceKey: Model.workspaceKey(Hyprland.focusedWorkspace)
+    || focusedWorkspaceKey
   readonly property string focusedLayoutId: workspaceLayoutId(focusedWorkspaceKey,
     workspaceMonitors[focusedWorkspaceKey])
   readonly property var focusedLayout: Model.findLayout(config, focusedLayoutId)
@@ -366,13 +433,61 @@ Panel {
     var ids = []
     var i
     var values = Hyprland.workspaces ? Hyprland.workspaces.values : []
+    if (hasMonitorBlocks) {
+      var own = Model.blockWorkspaceIds(monitorBlock)
+      var guests = []
+      for (i = 0; i < values.length; i++) {
+        var key = Model.workspaceKey(values[i])
+        if (key === null || own.indexOf(key) !== -1) continue
+        var onThisMonitor = monitorName !== "" && values[i].monitor
+          && String(values[i].monitor.name || "") === monitorName
+        if (onThisMonitor && guests.indexOf(key) === -1) guests.push(key)
+      }
+      guests.sort(Model.compareWorkspaceKeys)
+      return own.concat(guests)
+    }
     for (i = 0; i < values.length; i++) {
-      var key = Model.workspaceKey(values[i])
-      if (key !== null && ids.indexOf(key) === -1) ids.push(key)
+      var k = Model.workspaceKey(values[i])
+      if (k !== null && ids.indexOf(k) === -1) ids.push(k)
     }
     var hasNamed = ids.some(function(id) { return id.indexOf("name:") === 0 })
     if (!hasNamed) {
       for (i = 1; i <= 10; i++) if (ids.indexOf(String(i)) === -1) ids.push(String(i))
+    }
+    ids.sort(Model.compareWorkspaceKeys)
+    return ids
+  }
+
+  onWorkspaceRowChanged: {
+    if (workspaceRow.length === 0) return
+    if (selectedWorkspace === "" || workspaceRow.indexOf(selectedWorkspace) === -1) {
+      if (focusedWorkspaceKey !== "") {
+        selectedWorkspace = focusedWorkspaceKey
+        workspacePinned = false
+      }
+    }
+  }
+
+  readonly property var allWorkspaceIds: {
+    var ids = []
+    var i
+    var values = Hyprland.workspaces ? Hyprland.workspaces.values : []
+    for (i = 0; i < values.length; i++) {
+      var key = Model.workspaceKey(values[i])
+      if (key !== null && ids.indexOf(key) === -1) ids.push(key)
+    }
+    if (hasMonitorBlocks) {
+      for (var mon in monitorBlocks) {
+        var blockIds = Model.blockWorkspaceIds(monitorBlocks[mon])
+        for (i = 0; i < blockIds.length; i++) {
+          if (ids.indexOf(blockIds[i]) === -1) ids.push(blockIds[i])
+        }
+      }
+    } else {
+      var hasNamed = ids.some(function(id) { return id.indexOf("name:") === 0 })
+      if (!hasNamed) {
+        for (i = 1; i <= 10; i++) if (ids.indexOf(String(i)) === -1) ids.push(String(i))
+      }
     }
     ids.sort(Model.compareWorkspaceKeys)
     return ids
@@ -412,7 +527,16 @@ Panel {
   readonly property var overviewRow: {
     if (!root.overviewOpen) return []
     var out = []
-    var rows = Model.overviewWorkspaces(root.windowsByWorkspace, root.focusedWorkspaceKey)
+    var rows = Model.overviewWorkspaces(root.windowsByWorkspace, root.globalFocusedWorkspaceKey)
+    var distinctMonitors = ({})
+    var monitorCount = 0
+    for (var m = 0; m < rows.length; m++) {
+      var mon = root.workspaceMonitors[rows[m].key] || ""
+      if (mon !== "" && !distinctMonitors[mon]) {
+        distinctMonitors[mon] = true
+        monitorCount++
+      }
+    }
     for (var i = 0; i < rows.length; i++) {
       var key = rows[i].key
       var names = []
@@ -422,14 +546,20 @@ Panel {
         names.push(app.count > 1 ? label + " ×" + app.count : label)
       }
       var monitor = root.workspaceMonitors[key] || ""
+      var ownerBlock = monitor !== "" && root.monitorBlocks[monitor] !== undefined
+        ? root.monitorBlocks[monitor] : null
       var layoutId = root.workspaceLayoutId(key, monitor)
       var layout = Model.findLayout(root.config, layoutId)
       var entry = root.libraryEntry(layoutId)
       var windows = root.tiledCounts[key]
+      var wsLabel = root.displayWorkspaceLabel(key, false, ownerBlock)
+      if (root.hasMonitorBlocks && monitorCount > 1 && monitor !== "") {
+        wsLabel = wsLabel + " (" + monitor + ")"
+      }
       out.push({
         workspace: key,
-        label: Model.workspaceLabel(key),
-        focused: key === root.focusedWorkspaceKey,
+        label: wsLabel,
+        focused: key === root.globalFocusedWorkspaceKey,
         // A Hyprland built-in still gets a picture, drawn faint, the way the
         // strip and the bar icon draw it.
         layout: layout || (entry ? entry.thumb : null),
@@ -448,8 +578,27 @@ Panel {
   readonly property string overviewFreeWorkspace: {
     var taken = []
     for (var i = 0; i < overviewRow.length; i++) taken.push(overviewRow[i].workspace)
-    return Model.freeWorkspace(taken) || ""
+    return Model.freeWorkspace(taken, hasMonitorBlocks ? { block: focusedMonitorBlock } : null) || ""
   }
+  readonly property string overviewFreeWorkspaceLabel: {
+    if (overviewFreeWorkspace === "") return ""
+    var label = displayWorkspaceLabel(overviewFreeWorkspace, false, focusedMonitorBlock)
+    if (!hasMonitorBlocks) return label
+    var focusedMon = Hyprland.focusedMonitor ? String(Hyprland.focusedMonitor.name || "") : ""
+    var distinct = ({})
+    var count = 0
+    for (var i = 0; i < overviewRow.length; i++) {
+      var mon = workspaceMonitors[overviewRow[i].workspace] || ""
+      if (mon !== "" && !distinct[mon]) {
+        distinct[mon] = true
+        count++
+      }
+    }
+    if (count > 1 && focusedMon !== "") return label + " (" + focusedMon + ")"
+    return label
+  }
+  readonly property int overviewBlockBase: hasMonitorBlocks
+    ? focusedMonitorBlock * Model.MONITOR_SLOTS : 0
 
   readonly property var library: {
     var out = [
@@ -554,8 +703,10 @@ Panel {
   function activateOverviewWorkspace(workspace) {
     var key = Model.workspaceKey(workspace)
     closeOverview()
-    if (key === null || key === focusedWorkspaceKey) return
-    if (bar) bar.run(Model.focusWorkspaceCommand(key))
+    if (key === null || key === globalFocusedWorkspaceKey) return
+    var targetMon = workspaceMonitors[key] || (Hyprland.focusedMonitor ? String(Hyprland.focusedMonitor.name || "") : monitorName)
+    var targetBlock = targetMon !== "" && monitorBlocks[targetMon] !== undefined ? monitorBlocks[targetMon] : focusedMonitorBlock
+    if (bar) bar.run(focusCommandFor(key, targetMon, targetBlock))
   }
 
   // The "new workspace" card goes to an empty number and opens the panel
@@ -568,13 +719,15 @@ Panel {
     var key = Model.workspaceKey(workspace)
     closeOverview()
     if (key === null) return
-    if (key === focusedWorkspaceKey) {
+    if (key === globalFocusedWorkspaceKey) {
       summon()
       return
     }
     pendingPanelWorkspace = key
     panelAfterFocus.restart()
-    if (bar) bar.run(Model.focusWorkspaceCommand(key))
+    var targetMon = workspaceMonitors[key] || (Hyprland.focusedMonitor ? String(Hyprland.focusedMonitor.name || "") : monitorName)
+    var targetBlock = targetMon !== "" && monitorBlocks[targetMon] !== undefined ? monitorBlocks[targetMon] : focusedMonitorBlock
+    if (bar) bar.run(focusCommandFor(key, targetMon, targetBlock))
   }
 
   Timer {
@@ -598,7 +751,8 @@ Panel {
     enabled: root.overviewOpen
     function onRawEvent(event) {
       if (["openwindow", "closewindow", "movewindowv2", "changefloatingmode",
-        "createworkspacev2", "destroyworkspacev2", "renameworkspace"].indexOf(event.name) !== -1) {
+        "createworkspacev2", "destroyworkspacev2", "moveworkspacev2", "changeworkspaceid",
+        "renameworkspace"].indexOf(event.name) !== -1) {
         overviewEvents.restart()
       }
     }
@@ -633,17 +787,21 @@ Panel {
     appSearch.text = ""
     appEditor.opened = false
     if (opened) {
-      if (!workspacePinned) selectedWorkspace = focusedWorkspaceKey
+      workspacePinned = false
+      if (focusedWorkspaceKey !== "") selectedWorkspace = focusedWorkspaceKey
       refreshCounts()
       refreshAppState()
     }
   }
 
   onFocusedWorkspaceKeyChanged: {
-    if (!workspacePinned && !opened) selectedWorkspace = focusedWorkspaceKey
+    if (!workspacePinned && !opened && focusedWorkspaceKey !== "") selectedWorkspace = focusedWorkspaceKey
+  }
+
+  onGlobalFocusedWorkspaceKeyChanged: {
     // The overview's "new workspace" card asked for the panel once Hyprland
     // arrives there.
-    if (pendingPanelWorkspace !== "" && pendingPanelWorkspace === focusedWorkspaceKey) {
+    if (pendingPanelWorkspace !== "" && pendingPanelWorkspace === globalFocusedWorkspaceKey) {
       pendingPanelWorkspace = ""
       panelAfterFocus.stop()
       summon()
@@ -1234,8 +1392,11 @@ Panel {
   function swapTargets(workspace) {
     var self = Model.normalizeWorkspaceId(workspace)
     if (self === null || sync.swapping) return []
+    var selfBlock = Model.workspaceBlockOf(self)
     return workspaceRow.filter(function(id) {
-      return Model.normalizeWorkspaceId(id) !== null && id !== self
+      if (Model.normalizeWorkspaceId(id) === null || id === self) return false
+      if (hasMonitorBlocks && Model.workspaceBlockOf(id) !== selfBlock) return false
+      return true
     })
   }
 
@@ -1292,7 +1453,12 @@ Panel {
     store.mutate(function(draft) {
       var layout = JSON.parse(JSON.stringify(shot.layout))
       layout.id = id
-      layout.name = "Workspace " + key
+      var captureMon = root.workspaceMonitors[key] || ""
+      var captureBase = "Workspace " + root.displayWorkspaceLabel(key, false)
+      if (root.hasMonitorBlocks && Object.keys(root.monitorBlocks).length > 1 && captureMon !== "") {
+        captureBase = captureBase + " (" + captureMon + ")"
+      }
+      layout.name = Model.uniqueLayoutName(draft, captureBase)
       draft.layouts.push(layout)
       var target = Model.findProfile(draft, draft.activeProfile)
       if (!target) return
@@ -1827,6 +1993,7 @@ Panel {
   onWorkspaceMonitorsChanged: if (store.ready) syncTimer.restart()
 
   Component.onCompleted: {
+    if (!workspacePinned && focusedWorkspaceKey !== "") selectedWorkspace = focusedWorkspaceKey
     sync.ensureLoader()
     rebuildCatalog()
     refreshAppState()
@@ -1889,11 +2056,16 @@ Panel {
     // optional here.
     function status(): string {
       var out = []
-      var ids = root.workspaceRow
+      var ids = Model.managedWorkspaceIds(root.config, root.allWorkspaceIds, root.monitorBlocks)
+      var pins = Model.pinEntries(root.config)
+      for (var p = 0; p < pins.length; p++) {
+        if (ids.indexOf(pins[p].workspace) === -1) ids.push(pins[p].workspace)
+      }
+      ids.sort(Model.compareWorkspaceKeys)
       for (var i = 0; i < ids.length; i++) {
         var key = String(ids[i])
         var id = Model.layoutIdForWorkspace(root.config, ids[i], root.workspaceMonitors[key])
-        var focused = ids[i] === root.focusedWorkspaceKey
+        var focused = ids[i] === root.globalFocusedWorkspaceKey
         if (Model.isBuiltin(id) && Model.pinsForWorkspace(root.config, ids[i]).length === 0 && !focused) {
           continue
         }
@@ -1911,7 +2083,7 @@ Panel {
 
     function json(): string {
       return JSON.stringify(
-        Model.stateJson(root.config, root.workspaceMonitors, root.workspaceRow), null, 2)
+        Model.stateJson(root.config, root.workspaceMonitors, root.allWorkspaceIds, root.monitorBlocks), null, 2)
     }
 
     function profiles(): string {
@@ -1967,8 +2139,8 @@ Panel {
       if (!store.ready) return store.lastError || "The layout config is not ready"
       var from = Model.normalizeWorkspaceId(a)
       var to = Model.normalizeWorkspaceId(b)
-      if (from === null) return "workspace " + a + " is not a number from 1 to 99"
-      if (to === null) return "workspace " + b + " is not a number from 1 to 99"
+      if (from === null) return "workspace " + a + " is not a valid workspace number"
+      if (to === null) return "workspace " + b + " is not a valid workspace number"
       if (from === to) return "nothing to swap: both are workspace " + from
       if (!root.swapWorkspaces(from, to)) return "a swap is already underway"
       return "swapping workspace " + from + " and workspace " + to
@@ -2101,6 +2273,20 @@ Panel {
     when: overviewLoader.status === Loader.Ready
     property: "freeWorkspace"
     value: root.overviewFreeWorkspace
+  }
+
+  Binding {
+    target: overviewLoader.item
+    when: overviewLoader.status === Loader.Ready
+    property: "freeWorkspaceLabel"
+    value: root.overviewFreeWorkspaceLabel
+  }
+
+  Binding {
+    target: overviewLoader.item
+    when: overviewLoader.status === Loader.Ready
+    property: "blockBase"
+    value: root.overviewBlockBase
   }
 
   Connections {
@@ -2320,8 +2506,10 @@ Panel {
                   return value === undefined ? 0 : value
                 }
 
-                width: modelData.indexOf("name:") === 0
-                  ? Math.max(Style.space(42), Math.min(Style.space(78), Style.space(8) * Model.workspaceLabel(modelData).length + Style.space(10)))
+                readonly property string chipLabel: root.displayWorkspaceLabel(modelData, true)
+
+                width: modelData.indexOf("name:") === 0 || chipLabel.length > 2
+                  ? Math.max(Style.space(42), Math.min(Style.space(78), Style.space(8) * chipLabel.length + Style.space(10)))
                   : Style.space(34)
                 height: Style.space(40)
                 radius: Style.cornerRadius
@@ -2352,7 +2540,7 @@ Panel {
                   Text {
                     anchors.horizontalCenter: parent.horizontalCenter
                     textFormat: Text.PlainText
-                    text: chip.modelData === "10" ? "0" : Model.workspaceLabel(chip.modelData)
+                    text: chip.chipLabel
                     width: chip.width - Style.space(8)
                     horizontalAlignment: Text.AlignHCenter
                     elide: Text.ElideRight
@@ -2381,7 +2569,7 @@ Panel {
                       root.openWorkspaceMenu(chip.modelData, chip, mouse.x, mouse.y)
                       return
                     }
-                    if (root.bar) root.bar.run(Model.focusWorkspaceCommand(chip.modelData))
+                    if (root.bar) root.bar.run(root.focusCommandFor(chip.modelData))
                     root.workspacePinned = false
                   }
                 }
@@ -2443,7 +2631,7 @@ Panel {
                       ? "Workspaces default to"
                       : (root.assigningMonitor
                         ? root.selectedMonitor + " defaults to"
-                        : "Workspace " + Model.workspaceLabel(root.selectedWorkspace) + " uses")
+                        : "Workspace " + root.displayWorkspaceLabel(root.selectedWorkspace, false) + " uses")
                     return who + " Hyprland's " + root.selectedLayoutId
                   }
                   color: Util.alpha(root.fg, 0.7)
@@ -2648,7 +2836,7 @@ Panel {
                 var said = []
                 if (root.pinnedHere.length > 0) {
                   said.push(root.pinnedHere.length + " pinned to workspace " +
-                    Model.workspaceLabel(root.selectedWorkspace))
+                    root.displayWorkspaceLabel(root.selectedWorkspace, false))
                 }
                 if (root.caughtHere.length > 0 && root.selectedLayout) {
                   said.push(root.caughtHere.length + " caught by " + root.selectedLayout.name)
@@ -2691,7 +2879,7 @@ Panel {
               bordered: true
               fontSize: Style.font.caption
               verticalPadding: Style.spacing.xs
-              text: "Workspace " + Model.workspaceLabel(root.selectedWorkspace)
+              text: "Workspace " + root.displayWorkspaceLabel(root.selectedWorkspace, false)
               selected: !root.catching
               tooltipText: "Move the app here and give it this place"
               onClicked: root.pinTarget = "workspace"
@@ -2748,6 +2936,7 @@ Panel {
             config: root.config
             foreground: root.fg
             accent: root.accent
+            workspaceDisplay: root.displayWorkspaceLabel(appEditor.workspace, false)
             onSaved: function(original, match, workspace, slots, command, name, group) {
               root.saveAppPin(original, match, workspace, slots, command, name, group)
             }
@@ -2821,7 +3010,7 @@ Panel {
                         if (slots.length === 0) return "any slot"
                         return (slots.length === 1 ? "slot " : "slots ") + slots.join(", ")
                       }
-                      if (appRow.modelData.elsewhere !== "") return "on " + appRow.modelData.elsewhere
+                      if (appRow.modelData.elsewhere !== "") return "on " + root.formatElsewhereWorkspace(appRow.modelData.elsewhere)
                       if (appRow.modelData.literal) return "as typed"
                       return appRow.modelData.running ? "open" : "installed"
                     }
@@ -2905,7 +3094,7 @@ Panel {
                   var app = root.missingApps[i]
                   names.push(app.count > 1 ? app.name + " \u00d7" + app.count : app.name)
                 }
-                return "Open on workspace " + Model.workspaceLabel(root.selectedWorkspace) + ": " + names.join(", ")
+                return "Open on workspace " + root.displayWorkspaceLabel(root.selectedWorkspace, false) + ": " + names.join(", ")
               }
               onClicked: root.requestLaunch(String(root.selectedWorkspace), root.followLaunches)
             }
@@ -2934,9 +3123,9 @@ Panel {
               verticalPadding: Style.spacing.xs
               text: root.autostartHere ? "at login \u2192 open these" : "at login \u2192 nothing"
               tooltipText: root.autostartHere
-                ? "Workspace " + Model.workspaceLabel(root.selectedWorkspace) +
+                ? "Workspace " + root.displayWorkspaceLabel(root.selectedWorkspace, false) +
                   " opens its apps by itself when you log in. Click to stop."
-                : "Open everything pinned to workspace " + Model.workspaceLabel(root.selectedWorkspace) +
+                : "Open everything pinned to workspace " + root.displayWorkspaceLabel(root.selectedWorkspace, false) +
                   " when you log in, once per session"
               onClicked: root.toggleAutostart(root.selectedWorkspace)
             }
@@ -2984,7 +3173,7 @@ Panel {
               PanelActionButton {
                 foreground: root.fg
                 iconText: "󰄀"
-                tooltipText: "Build a layout from the windows on workspace " + Model.workspaceLabel(root.selectedWorkspace)
+                tooltipText: "Build a layout from the windows on workspace " + root.displayWorkspaceLabel(root.selectedWorkspace, false)
                 onClicked: root.captureWorkspace(root.selectedWorkspace)
               }
 
@@ -3037,7 +3226,7 @@ Panel {
               bordered: true
               fontSize: Style.font.caption
               verticalPadding: Style.spacing.xs
-              text: "Workspace " + Model.workspaceLabel(root.selectedWorkspace)
+              text: "Workspace " + root.displayWorkspaceLabel(root.selectedWorkspace, false)
               selected: !root.assigningAll && !root.assigningMonitor
               tooltipText: "Only this workspace uses the layout you pick"
               onClicked: root.assignTarget = "workspace"
