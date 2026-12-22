@@ -198,6 +198,8 @@ To use tabs in one part of the screen, click a place on the canvas and turn on
 add to the place later is one more tab. To open more than one window of an app as
 tabs, click the pencil beside the app and set `Tabs`. The limit is 32.
 
+![Two apps that share place 2 as tabs](screenshots/tabs.png)
+
 Omarchy has the keys for tabs:
 
 | Key | Result |
