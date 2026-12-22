@@ -21,6 +21,7 @@ Item {
   property bool fromDisk: false
   property string lastError: ""
   property int missingReads: 0
+  property int saveTries: 0
   property bool retryRead: false
   property string sourceToken: "missing"
 
@@ -40,10 +41,22 @@ Item {
   function save(document) {
     if (!ready) return false
     apply(document)
+    saveTries = 0
+    write()
+    return true
+  }
+
+  function write() {
     var text = JSON.stringify(config, null, 2) + "\n"
     sourceToken = Model.contentToken(text)
     file.setText(text)
-    return true
+  }
+
+  // Hyprland gets nothing that is not on the disk. So one failed write would
+  // also hold back each later change.
+  function saveFailed() {
+    lastError = "Cannot save the layout config: " + path
+    if (saveTries < 5) saveRetry.restart()
   }
 
   // Edit through a callback that mutates a private copy. Saves callers from
@@ -72,6 +85,7 @@ Item {
         throw new Error("The config must contain a JSON object")
       }
       fromDisk = true
+      saveRetry.stop()
       sourceToken = Model.contentToken(text)
       missingReads = 0
       lastError = ""
@@ -122,12 +136,21 @@ Item {
     onLoaded: root.adopt(text())
 
     onLoadFailed: function(error) { root.readFailed(error) }
-    onSaveFailed: root.lastError = "Cannot save the layout config: " + root.path
+    onSaveFailed: root.saveFailed()
     onSaved: root.lastError = ""
 
     // text() is stale inside the change signal, so re-read and let onLoaded
     // parse fresh content. This is the path a hand-edit arrives on.
     onFileChanged: reload()
+  }
+
+  Timer {
+    id: saveRetry
+    interval: 300
+    onTriggered: {
+      root.saveTries++
+      root.write()
+    }
   }
 
   // FileView can remain silent for a missing path. Confirm absence twice.

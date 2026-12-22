@@ -4,7 +4,9 @@ import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
-Column {
+// Everything about one app on one workspace. Save also confirms the command, so
+// this is the place where a user allows what an older release wrote.
+Rectangle {
   id: root
 
   property var config: null
@@ -14,34 +16,41 @@ Column {
   property string original: ""
   property string workspace: ""
   property string workspaceDisplay: ""
+  // The command needs a look before anything runs it.
+  property bool review: false
   property string error: ""
-  readonly property bool editing: classInput.activeFocus || nameInput.activeFocus
-    || commandInput.activeFocus || slotsInput.activeFocus || groupInput.activeFocus
-    || saveButton.activeFocus || cancelButton.activeFocus
+  readonly property bool editing: opened && (nameField.active || classField.active || commandField.active
+    || placesField.active || tabsField.active || saveButton.activeFocus || cancelButton.activeFocus)
 
   signal saved(string original, string match, string workspace, string slots, string command, string name, string group)
   signal cancelled()
 
   visible: opened
-  spacing: Style.spacing.sm
+  implicitHeight: opened ? form.implicitHeight + Style.spacing.lg * 2 : 0
+  radius: Style.cornerRadius
+  color: Util.alpha(foreground, 0.04)
+  border.width: 1
+  border.color: Util.alpha(review ? Commons.Color.urgent : foreground, review ? 0.6 : 0.15)
 
-  function edit(match, pin, target, slot) {
+  function edit(match, pin, target, slot, needsReview) {
     original = match || ""
     workspace = target
-    classInput.text = match || ""
-    nameInput.text = pin && pin.name ? pin.name : ""
-    commandInput.text = pin && pin.command ? pin.command : ""
-    slotsInput.text = pin ? (pin.slots || []).join(", ") : (slot > 0 ? String(slot) : "")
-    groupInput.text = String(pin && pin.group ? pin.group : 0)
+    review = needsReview === true
+    nameField.text = pin && pin.name ? pin.name : ""
+    classField.text = match || ""
+    commandField.text = pin && pin.command ? pin.command : ""
+    placesField.text = pin ? (pin.slots || []).join(", ") : (slot > 0 ? String(slot) : "")
+    tabsField.text = String(pin && pin.group ? pin.group : 0)
     error = ""
     opened = true
-    classInput.forceActiveFocus()
+    if (review) commandField.take()
+    else classField.take()
   }
 
   function submit() {
-    error = Model.pinEditorError(config, original, classInput.text, commandInput.text, slotsInput.text, groupInput.text)
+    error = Model.pinEditorError(config, original, classField.text, commandField.text, placesField.text, tabsField.text)
     if (error !== "") return
-    saved(original, classInput.text.trim(), workspace, slotsInput.text, commandInput.text, nameInput.text, groupInput.text)
+    saved(original, classField.text.trim(), workspace, placesField.text, commandField.text, nameField.text, tabsField.text)
   }
 
   function close() {
@@ -51,137 +60,145 @@ Column {
 
   Keys.onEscapePressed: root.close()
 
-  Text {
-    text: "App on workspace " + (root.workspaceDisplay !== "" ? root.workspaceDisplay : Model.workspaceLabel(root.workspace))
-    textFormat: Text.PlainText
-    color: root.foreground
-    font.family: Style.font.family
-    font.pixelSize: Style.font.bodySmall
-  }
+  component Field: Item {
+    id: field
+    property string label: ""
+    property string placeholder: ""
+    property alias text: input.text
+    property alias input: input
+    readonly property bool active: input.activeFocus
 
-  Text {
-    text: "Window class"
-    color: root.foreground
-    font.family: Style.font.family
-    font.pixelSize: Style.font.caption
-  }
-  TextField {
-    id: classInput
-    width: parent.width
-    foreground: root.foreground
-    accent: root.accent
-    placeholderText: "brave-work"
-    Accessible.name: "Window class"
-    onAccepted: root.submit()
-  }
+    function take() { input.forceActiveFocus() }
 
-  Text {
-    text: "Display name"
-    color: root.foreground
-    font.family: Style.font.family
-    font.pixelSize: Style.font.caption
-  }
-  TextField {
-    id: nameInput
-    maximumLength: 60
-    width: parent.width
-    foreground: root.foreground
-    accent: root.accent
-    placeholderText: "Optional"
-    Accessible.name: "Display name"
-    onAccepted: root.submit()
-  }
+    width: form.width
+    height: input.height
 
-  Text {
-    text: "Launch command"
-    color: root.foreground
-    font.family: Style.font.family
-    font.pixelSize: Style.font.caption
-  }
-  TextField {
-    id: commandInput
-    width: parent.width
-    foreground: root.foreground
-    accent: root.accent
-    placeholderText: "Use the flag that sets this window class"
-    Accessible.name: "Launch command"
-    onAccepted: root.submit()
-  }
-
-  Text {
-    text: "Slots"
-    color: root.foreground
-    font.family: Style.font.family
-    font.pixelSize: Style.font.caption
-  }
-  TextField {
-    id: slotsInput
-    width: parent.width
-    foreground: root.foreground
-    accent: root.accent
-    placeholderText: "Any slot, or a list such as 1, 3"
-    Accessible.name: "Slots"
-    onAccepted: root.submit()
-  }
-
-  Text {
-    width: parent.width
-    text: "Windows to restore in one tab group"
-    color: root.foreground
-    font.family: Style.font.family
-    font.pixelSize: Style.font.caption
-    wrapMode: Text.WordWrap
-  }
-  TextField {
-    id: groupInput
-    width: parent.width
-    foreground: root.foreground
-    accent: root.accent
-    validator: IntValidator { bottom: 0; top: Model.MAX_GROUP_WINDOWS }
-    inputMethodHints: Qt.ImhDigitsOnly
-    Accessible.name: "Windows in one tab group"
-    onAccepted: root.submit()
-  }
-
-  Text {
-    width: parent.width
-    text: "Zero disables tab restoration. A group uses the first slot. An empty command uses the installed app's launcher."
-    color: Util.alpha(root.foreground, 0.75)
-    font.family: Style.font.family
-    font.pixelSize: Style.font.caption
-    wrapMode: Text.WordWrap
-  }
-
-  Text {
-    width: parent.width
-    visible: root.error !== ""
-    text: root.error
-    textFormat: Text.PlainText
-    color: Commons.Color.urgent
-    font.family: Style.font.family
-    font.pixelSize: Style.font.caption
-    wrapMode: Text.WordWrap
-  }
-
-  Flow {
-    width: parent.width
-    spacing: Style.spacing.sm
-    Button {
-      id: saveButton
-      focusable: true
-      text: "Save pin"
-      foreground: root.foreground
-      accent: root.accent
-      bordered: true
-      onClicked: root.submit()
+    Text {
+      anchors.left: parent.left
+      anchors.verticalCenter: parent.verticalCenter
+      width: Style.space(92)
+      textFormat: Text.PlainText
+      text: field.label
+      color: Util.alpha(root.foreground, 0.7)
+      font.family: Style.font.family
+      font.pixelSize: Style.font.caption
+      elide: Text.ElideRight
     }
-    Button {
-      id: cancelButton
-      focusable: true
-      text: "Cancel"
+
+    TextField {
+      id: input
+      anchors.right: parent.right
+      width: parent.width - Style.space(96)
+      verticalPadding: Style.spacing.sm
       foreground: root.foreground
       accent: root.accent
-      onClicked: root.close()
+      placeholderText: field.placeholder
+      Accessible.name: field.label
+      onAccepted: root.submit()
+    }
+  }
+
+  component Note: Text {
+    width: form.width
+    textFormat: Text.PlainText
+    color: Util.alpha(root.foreground, 0.6)
+    font.family: Style.font.family
+    font.pixelSize: Style.font.caption
+    wrapMode: Text.WordWrap
+  }
+
+  Column {
+    id: form
+    x: Style.spacing.lg
+    y: Style.spacing.lg
+    width: parent.width - Style.spacing.lg * 2
+    spacing: Style.spacing.sm
+
+    Text {
+      width: parent.width
+      textFormat: Text.PlainText
+      text: (root.original === "" ? "New app" : (nameField.text !== "" ? nameField.text : root.original))
+        + " on workspace " + (root.workspaceDisplay !== "" ? root.workspaceDisplay : Model.workspaceLabel(root.workspace))
+      color: root.foreground
+      font.family: Style.font.family
+      font.pixelSize: Style.font.bodySmall
+      font.bold: true
+      elide: Text.ElideRight
+    }
+
+    Note {
+      visible: root.review
+      text: "An older version of this plugin saved this command. Read it. Save it to allow it, or clear it to use the launcher of the installed app."
+      color: Commons.Color.urgent
+    }
+
+    Field {
+      id: classField
+      label: "Window class"
+      placeholder: "brave-work"
+    }
+
+    Field {
+      id: nameField
+      label: "Name"
+      placeholder: "Optional"
+      input.maximumLength: 60
+    }
+
+    Field {
+      id: commandField
+      label: "Command"
+      placeholder: root.original === "" ? "The command that opens it" : "The launcher of the installed app"
+    }
+
+    Field {
+      id: placesField
+      label: "Places"
+      placeholder: "Any place, or a list such as 1, 3"
+    }
+
+    Field {
+      id: tabsField
+      label: "Tabs"
+      input.validator: IntValidator { bottom: 0; top: Model.MAX_GROUP_WINDOWS }
+      input.inputMethodHints: Qt.ImhDigitsOnly
+    }
+
+    Note {
+      text: "Tabs is the number of windows to open as one tab group in the first place. Use 0 for separate windows."
+    }
+
+    Note {
+      visible: root.error !== ""
+      text: root.error
+      color: Commons.Color.urgent
+    }
+
+    Row {
+      spacing: Style.spacing.sm
+
+      Button {
+        id: saveButton
+        focusable: true
+        text: root.review ? "Allow and save" : "Save"
+        foreground: root.foreground
+        accent: root.accent
+        bordered: true
+        fontSize: Style.font.bodySmall
+        verticalPadding: Style.spacing.xs
+        onClicked: root.submit()
+      }
+
+      Button {
+        id: cancelButton
+        focusable: true
+        text: "Cancel"
+        foreground: root.foreground
+        accent: root.accent
+        fontSize: Style.font.bodySmall
+        verticalPadding: Style.spacing.xs
+        onClicked: root.close()
+      }
     }
   }
 }

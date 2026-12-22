@@ -3,135 +3,154 @@ import Quickshell
 import Quickshell.Io
 import "Model.js" as Model
 
-// Follow changed Super+L files. A directory rescan is not a new layout choice.
+// Notice Omarchy's Super+L, which keeps the layout of each workspace in a file.
+// The key and the files belong to Omarchy: this only says when to let go of a
+// workspace, and deletes a file that a pick in the panel made wrong.
 Item {
   id: root
 
   property var config: null
   property var workspaceMonitors: ({})
-  property bool active: true
-  property var snapshot: null
-  property var pendingLive: ({})
-  property var scanLive: ({})
-  property bool scanAgain: false
 
+  // Watch the folder. True in one copy per shell process.
+  property bool watching: false
+  // Read the files. False while the workspaces are unknown or trade numbers.
+  property bool active: false
+
+  property var snapshot: null
+  property var pendingForget: ({})
+  property var scanForget: ({})
+  property bool scanAgain: false
+  property int watchStarts: 0
+
+  // Save this document.
   signal followed(var document)
+  // Look at the live layouts. A press can change one and leave no file.
+  signal pressed()
 
   readonly property string home: Quickshell.env("HOME")
   readonly property string stateHome: Quickshell.env("XDG_STATE_HOME") || (home + "/.local/state")
   readonly property string dir: stateHome + "/omarchy/workspace-layouts"
+  // Omarchy writes this file each time it tells the user about a new layout.
+  readonly property string noticeName: "workspace-layout-notification"
 
   function scan() {
-    if (!root.active || !root.config) return
+    if (!active || !config) return
     if (scanProcess.running) {
       scanAgain = true
       return
     }
     scanAgain = false
-    scanLive = pendingLive
-    pendingLive = ({})
+    scanForget = pendingForget
+    pendingForget = ({})
+    scanProcess.command = Model.omarchyToggleScanArgs(dir, scanForget)
     scanProcess.running = true
   }
 
   function ingest(text) {
-    if (!active || !config) {
-      var pending = pendingLive
-      for (var key in scanLive) pending[key] = true
-      pendingLive = pending
-      return
-    }
-    var current = Model.parseOmarchyToggleSnapshot(text)
-    var changes = Model.omarchyToggleChanges(snapshot, current, scanLive)
-    snapshot = current
-    var next = Model.followOmarchyToggles(config, changes, { workspaceMonitors: workspaceMonitors })
+    var previous = snapshot
+    snapshot = Model.parseOmarchyToggleSnapshot(text)
+    var next = Model.followOmarchyToggles(config, previous, snapshot, workspaceMonitors)
     if (next) followed(next)
   }
 
+  // Delete the files of these workspaces. A file that changed since the last
+  // read holds a new choice, so it stays.
+  function forget(ids) {
+    var wanted = Object.assign({}, pendingForget)
+    var found = false
+    for (var i = 0; i < ids.length; i++) {
+      var key = Model.normalizeWorkspaceId(ids[i])
+      if (key === null || !snapshot || !snapshot[key]) continue
+      wanted[key] = snapshot[key].stamp
+      found = true
+    }
+    if (!found) return
+    pendingForget = wanted
+    scanTimer.restart()
+  }
+
+  // Omarchy reads its file to know which layout the next press starts from. So
+  // a file goes when the document has another layout for the workspace.
+  function prune() {
+    if (active && snapshot) forget(Model.staleOmarchyToggles(config, snapshot, workspaceMonitors))
+  }
+
+  function watched(line) {
+    watchStarts = 0
+    // inotifywait does not end when its folder goes away, and it reports
+    // nothing after that. The watch timer makes the folder and starts again.
+    if (line.indexOf("DELETE_SELF") === 0) {
+      watchProcess.running = false
+      return
+    }
+    var name = line.slice(line.indexOf(" ") + 1)
+    var file = /^\d+\.lua$/.test(name)
+    if (file) scanTimer.restart()
+    if (file || name === noticeName) pressed()
+  }
+
   onActiveChanged: if (active) scanTimer.restart()
+  onWatchingChanged: {
+    if (watching) startTimer.restart()
+    else watchProcess.running = false
+  }
+
+  // A copy can lead for a moment while the shell takes the others down. The
+  // delay keeps that copy from starting anything.
+  Timer {
+    id: startTimer
+    interval: 100
+    onTriggered: if (root.watching && !watchProcess.running) ensureDir.running = true
+  }
 
   Process {
     id: ensureDir
-    running: true
     command: ["mkdir", "-p", root.dir]
-    onExited: function(exitCode) {
-      if (exitCode !== 0) return
-      dirWatch.reload()
-      watchProcess.running = true
+    onExited: {
+      if (root.watching && root.watchStarts < 5) {
+        root.watchStarts++
+        watchProcess.running = true
+      }
+      // Nobody watched until now.
       scanTimer.restart()
+      root.pressed()
     }
-  }
-
-  FileView {
-    id: dirWatch
-    path: root.dir
-    watchChanges: true
-    printErrors: false
-    onFileChanged: scanTimer.restart()
   }
 
   Process {
     id: watchProcess
-    command: ["inotifywait", "-m", "-q",
-      "-e", "close_write", "-e", "create", "-e", "moved_to", "--format", "%f", root.dir]
+    // The kernel ends it with the shell. Without that, each restart of the shell
+    // leaves one behind for good.
+    command: ["setpriv", "--pdeathsig", "TERM", "inotifywait", "-m", "-q", "-e", "close_write", "-e", "moved_to",
+      "-e", "delete", "-e", "delete_self", "--format", "%e %f", root.dir, root.stateHome + "/omarchy"]
     stdout: SplitParser {
-      onRead: function(line) {
-        var match = /^(\d+)\.lua$/.exec(String(line))
-        var key = match ? Model.normalizeWorkspaceId(match[1]) : null
-        if (key === null) return
-        var pending = root.pendingLive
-        pending[key] = true
-        root.pendingLive = pending
-        scanTimer.restart()
-      }
+      onRead: function(line) { root.watched(String(line)) }
     }
+  }
+
+  // inotifywait comes with Omarchy. If it does not run, read the folder on a
+  // timer instead, and stop the attempts to start it after 5 of them.
+  Timer {
+    interval: 3000
+    repeat: true
+    running: root.watching && !watchProcess.running
+    onTriggered: ensureDir.running = true
   }
 
   Process {
     id: scanProcess
-    // The fingerprint includes nanoseconds. Polls also detect a rewrite with identical content.
-    command: ["sh", "-c",
-      "[ -d \"$1\" ] && [ -r \"$1\" ] || exit 1; " +
-      "for file in \"$1\"/*.lua; do [ -f \"$file\" ] || continue; " +
-      "name=${file##*/}; id=${name%.lua}; case $id in ''|*[!0-9]*) continue;; esac; " +
-      "stamp=$(stat -Lc '%i:%y:%z:%s' -- \"$file\") || continue; " +
-      "content=$(cat -- \"$file\") || continue; " +
-      "printf '\\036%s\\037%s\\037%s\\n' \"$id\" \"$stamp\" \"$content\"; done",
-      "workspace-layout-toggles", root.dir]
     stdout: StdioCollector { id: scanReply; waitForEnd: true }
     onExited: function(exitCode, exitStatus) {
-      if (exitCode === 0 && exitStatus === 0) root.ingest(String(scanReply.text || ""))
-      else {
-        var pending = root.pendingLive
-        for (var key in root.scanLive) pending[key] = true
-        root.pendingLive = pending
-      }
+      if (exitCode === 0 && exitStatus === 0 && root.active && root.config) root.ingest(scanReply.text)
+      else root.pendingForget = Object.assign({}, root.scanForget, root.pendingForget)
       if (root.scanAgain) scanTimer.restart()
     }
   }
-
-  function forget(ids) {
-    var command = ["rm", "-f", "--"]
-    for (var i = 0; i < ids.length; i++) {
-      var key = Model.normalizeWorkspaceId(ids[i])
-      if (key !== null) command.push(dir + "/" + key + ".lua")
-    }
-    if (command.length === 3) return
-    forgetProcess.command = command
-    forgetProcess.running = true
-  }
-
-  Process { id: forgetProcess }
 
   Timer {
     id: scanTimer
     interval: 80
     onTriggered: root.scan()
-  }
-
-  Timer {
-    interval: 2000
-    repeat: true
-    running: root.active
-    onTriggered: scanTimer.restart()
   }
 }

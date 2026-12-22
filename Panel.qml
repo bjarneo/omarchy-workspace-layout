@@ -7,6 +7,7 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
+import "Shared.js" as Shared
 
 Panel {
   id: root
@@ -37,7 +38,6 @@ Panel {
   // user has to know how to spell.
   property var runningApps: []
 
-
   // Whether picking a layout claims one workspace or becomes the default every
   // workspace falls back to. "All workspaces" is the setting most people want
   // first — one shape everywhere — and per-workspace is the exception.
@@ -55,7 +55,6 @@ Panel {
   property string armedDelete: ""
   readonly property bool armedRestore: armedDelete === "restore"
 
-  property string newProfileDraft: ""
   property bool creatingProfile: false
 
   readonly property var config: store.config
@@ -97,12 +96,26 @@ Panel {
     return 0
   }
 
+  // Hyprland keeps the first name of a workspace as its key, so a renamed one
+  // needs the name that it shows now.
+  readonly property var workspaceNames: Model.workspaceShownNames(Hyprland.workspaces ? Hyprland.workspaces.values : [])
+
   function displayWorkspaceLabel(workspace, compact, ownBlock) {
     return Model.workspaceDisplayLabel(workspace, {
       perMonitor: hasMonitorBlocks,
       compact: compact === true,
-      ownBlock: hasMonitorBlocks ? (ownBlock !== undefined ? ownBlock : monitorBlock) : null
+      ownBlock: hasMonitorBlocks ? (ownBlock !== undefined ? ownBlock : monitorBlock) : null,
+      names: workspaceNames
     })
+  }
+
+  // A command takes the name that the bar shows, and its answer uses that name.
+  function commandWorkspace(text) {
+    return Model.namedWorkspaceKey(text, workspaceNames)
+  }
+
+  function commandLabel(key) {
+    return workspaceNames[key] ? "name:" + workspaceNames[key] : key
   }
 
   function formatElsewhereWorkspace(workspace) {
@@ -141,18 +154,56 @@ Panel {
 
   readonly property string selectedMonitor: workspaceMonitors[String(selectedWorkspace)] || ""
 
-  // The canvas edits whatever the current target resolves to, so the shape on
-  // screen is always the one a click in the library would replace.
+  // What the current target has chosen. The canvas edits that, so the shape on
+  // screen is always the one that a click in the library replaces.
+  // `Model.UNMANAGED` means that Omarchy decides.
   readonly property string selectedLayoutId: {
-    if (assigningAll) return profile ? profile.fallback : "dwindle"
-    if (assigningMonitor) {
-      var monitors = profile ? profile.monitors : null
-      if (monitors && monitors[selectedMonitor]) return monitors[selectedMonitor]
-      return profile ? profile.fallback : "dwindle"
-    }
-    return workspaceLayoutId(selectedWorkspace, selectedMonitor)
+    if (!profile) return Model.UNMANAGED
+    if (assigningAll) return profile.fallback
+    if (assigningMonitor) return (profile.monitors && profile.monitors[selectedMonitor]) || profile.fallback
+    return Model.isWorkspaceManaged(config, selectedWorkspace, selectedMonitor)
+      ? Model.layoutIdForWorkspace(config, selectedWorkspace, selectedMonitor) : Model.UNMANAGED
   }
   readonly property var selectedLayout: Model.findLayout(config, selectedLayoutId)
+
+  readonly property var scopes: {
+    var out = [{ value: "workspace", label: "Workspace " + displayWorkspaceLabel(selectedWorkspace, false),
+      tip: "The layout is for this workspace only" }]
+    if (selectedMonitor !== "") out.push({ value: "monitor", label: selectedMonitor,
+      tip: "The layout is for each workspace on " + selectedMonitor + " that has none of its own" })
+    out.push({ value: "all", label: "All workspaces", tip: "The layout is for every workspace on every monitor" })
+    return out
+  }
+
+  // A pick for more than one workspace takes away the narrower choices, or they
+  // would overrule it. The panel says so before the click.
+  readonly property string scopeNote: {
+    var lost = Model.overruledChoices(config, { target: assignTarget, monitor: selectedMonitor,
+      workspaceMonitors: workspaceMonitors })
+    var what = []
+    if (lost.workspaces > 0) what.push(lost.workspaces + (lost.workspaces === 1 ? " workspace" : " workspaces"))
+    if (lost.monitors > 0) what.push(lost.monitors + (lost.monitors === 1 ? " monitor" : " monitors"))
+    return what.length === 0 ? "" : "A pick here replaces the choice of " + what.join(" and ") + "."
+  }
+
+  // The name over the canvas, and where that layout comes from.
+  readonly property string titleName: {
+    var id = selectedLayoutId === Model.UNMANAGED && assignTarget === "workspace"
+      ? workspaceLayoutId(selectedWorkspace, selectedMonitor) : selectedLayoutId
+    var entry = libraryEntry(id)
+    return entry ? entry.name : id
+  }
+  readonly property string titleSource: {
+    if (selectedLayoutId === Model.UNMANAGED) return assignTarget === "workspace" ? "from Omarchy" : ""
+    var source = assignTarget
+    if (source === "workspace") source = Model.layoutSource(config, selectedWorkspace, selectedMonitor)
+    else if (source === "monitor" && !(profile.monitors && profile.monitors[selectedMonitor])) source = "all"
+    if (source === "workspace") return "set for this workspace"
+    return source === "monitor" ? "the default of " + selectedMonitor : "the default of all workspaces"
+  }
+  // This workspace has a choice of its own over a default.
+  readonly property bool canInherit: assignTarget === "workspace" && !!profile
+    && !!profile.assignments[selectedWorkspace] && Model.inheritsLayout(config, selectedWorkspace, selectedMonitor)
 
   readonly property int selectedWindowCount: {
     var value = tiledCounts[String(selectedWorkspace)]
@@ -168,66 +219,161 @@ Panel {
   // as a whole. Clicking a tile sets it; the next app pinned goes there.
   property int selectedSlot: 0
 
-  // The right-click menu on a tile: which slot it belongs to and where to draw
-  // it. Zero means closed.
+  // The menu over the panel. It is for a place on the canvas, for a workspace,
+  // or for the profiles, so only one of these is set. The point is in the
+  // coordinates of the panel.
   property int menuSlot: 0
-  // The same overlay, opened on a workspace chip instead of a tile. Only one
-  // of the two is ever set.
   property string menuWorkspace: ""
+  property bool menuProfiles: false
   property real menuX: 0
   property real menuY: 0
 
-  readonly property bool menuOpen: menuSlot > 0 || menuWorkspace !== ""
+  readonly property bool menuOpen: menuSlot > 0 || menuWorkspace !== "" || menuProfiles
+  readonly property var menuItems: menuProfiles ? profileMenu()
+    : (menuWorkspace !== "" ? workspaceMenu(menuWorkspace) : (menuSlot > 0 ? placeMenu(menuSlot) : []))
 
-  // What that menu offers for the slot it was opened on. Actions that cannot
-  // apply are left out rather than shown greyed: the list is short enough to
-  // read at a glance and that keeps it that way.
-  readonly property var menuItems: {
-    var out = []
-    if (menuWorkspace !== "") {
-      var key = String(menuWorkspace)
-      var assigned = profile && profile.assignments ? profile.assignments[key] : ""
-      var resolved = Model.layoutIdForWorkspace(config, menuWorkspace, workspaceMonitors[key])
-      if ((assigned || !Model.isBuiltin(resolved)) && Model.isWorkspaceManaged(config, menuWorkspace, workspaceMonitors[key])) {
-        out.push({ key: "handback", label: "Hand back to Hyprland" })
-      }
-      out.push({ key: "capture", label: "Capture the windows here" })
-      var entries = Model.pinsForWorkspace(config, menuWorkspace)
-      if (entries.length > 0) out.push({ key: "clearapps", label: "Clear this workspace's apps" })
-      var targets = swapTargets(menuWorkspace)
-      for (var t = 0; t < targets.length; t++) {
-        out.push({ key: "swap:" + targets[t], label: "Swap with workspace " + root.displayWorkspaceLabel(targets[t], false) })
-      }
-      return out
-    }
-    if (menuSlot < 1) return out
+  // An action that cannot apply is not in the menu. A short list is faster to
+  // read than one with grey rows.
+  function placeMenu(slot) {
+    var out = [{ key: "add", label: "Put an app here" }]
+    var holds = function(entry) { return entry.slots.indexOf(slot) !== -1 }
+    if (pinnedHere.some(holds) || caughtHere.some(holds)) out.push({ key: "clear", label: "Clear the apps here" })
     var layout = selectedLayout
-    if (layout && layout.kind !== "grid") {
-      var at = slotPosition(menuSlot)
-      var room = Model.totalCells(layout.cells) < Model.MAX_SLOTS
-      // Named by what the user will see rather than by the layout's grain: in
-      // a rows layout the two axes swap, and "split top and bottom" is true
-      // either way.
-      var sideways = layout.orientation === "rows"
-      var alongLabel = sideways ? "Split top and bottom" : "Split side by side"
-      var acrossLabel = sideways ? "Split side by side" : "Split top and bottom"
-      if (room) out.push({ key: "along", label: alongLabel })
-      if (room) out.push({ key: "across", label: acrossLabel })
-      if (at >= 0 && layout.cells[at] > 1) out.push({ key: "merge", label: "Merge back into one" })
-      if (layout.weights.length > 1) out.push({ key: "remove", label: "Remove this slot" })
-      out.push({ key: "even", label: "Even out the split" })
+    if (!layout || layout.kind === "grid") return out
+
+    // The labels say what the user sees. In a layout of rows the two directions
+    // trade places.
+    var sideways = layout.orientation === "rows"
+    var can = Model.placeActions(layout, slot)
+    out.push({})
+    if (can.split) {
+      out.push({ key: "along", label: sideways ? "Split top and bottom" : "Split side by side" })
+      out.push({ key: "across", label: sideways ? "Split side by side" : "Split top and bottom" })
     }
-    out.push({ key: "add", label: "Put an app here" })
-    var claimed = false
-    var i
-    for (i = 0; i < pinnedHere.length; i++) {
-      if (pinnedHere[i].slots.indexOf(menuSlot) !== -1) claimed = true
-    }
-    for (i = 0; i < caughtHere.length; i++) {
-      if (caughtHere[i].slots.indexOf(menuSlot) !== -1) claimed = true
-    }
-    if (claimed) out.push({ key: "clear", label: "Clear the apps here" })
+    if (can.merge) out.push({ key: "merge", label: "Merge back into one" })
+    if (can.remove !== "") out.push({ key: "remove", label: "Remove this " + can.remove })
     return out
+  }
+
+  function workspaceMenu(workspace) {
+    var monitor = workspaceMonitors[workspace]
+    var out = [{ label: "Workspace " + displayWorkspaceLabel(workspace, false) }]
+    if (Model.isWorkspaceManaged(config, workspace, monitor)) {
+      out.push({ key: "handback", label: "Give it back to Omarchy" })
+    }
+    if (profile && profile.assignments[workspace] && Model.inheritsLayout(config, workspace, monitor)) {
+      out.push({ key: "inherit", label: "Use the default layout" })
+    }
+    out.push({ key: "capture", label: "Make a layout from its windows" })
+    if (Model.pinsForWorkspace(config, workspace).length > 0) out.push({ key: "clearapps", label: "Remove its apps" })
+    var targets = swapTargets(workspace)
+    if (targets.length > 0) {
+      out.push({}, { label: "Swap with workspace", choices: targets.map(function(target) {
+        return { key: "swap:" + target, label: displayWorkspaceLabel(target, false) }
+      }) })
+    }
+    return out
+  }
+
+  function profileMenu() {
+    var list = config ? config.profiles : []
+    var out = list.map(function(each) {
+      return { key: "profile:" + each.name, label: each.name, checked: each.name === activeProfileName }
+    })
+    out.push({}, { key: "new", label: "New profile from this one" })
+    var armed = armedDelete === "profile:" + activeProfileName
+    if (list.length > 1) {
+      out.push({ key: "delete", label: armed ? "Press again to delete it" : "Delete " + activeProfileName, danger: armed })
+    }
+    out.push({ key: "restore", label: armedRestore ? "Press again to delete all of it" : "Restore the defaults", danger: armedRestore })
+    return out
+  }
+
+  // ------------------------------------------------------------- keyboard
+
+  // One cursor for the whole panel. Each section lists its stops in `zones`.
+  property string cursorZone: ""
+  property int cursorIndex: 0
+  readonly property var cursorZones: [{ key: "profile", count: 1, columns: 1 }].concat(
+    strip.zones, { key: "scope", count: scopes.length, columns: scopes.length }, libraryView.zones, layoutTitle.zones,
+    selectedLayout ? [{ key: "places", count: canvas.drawnCount, columns: canvas.drawnCount }].concat(shapeControls.zones) : [],
+    apps.zones)
+
+  function cursorSection() {
+    return [strip, libraryView, layoutTitle, shapeControls, apps].find(function(section) {
+      return section.zones.some(function(zone) { return zone.key === cursorZone })
+    }) || null
+  }
+
+  function moveCursor(dx, dy) {
+    if (menuOpen) {
+      menu.move(dx + dy)
+      return
+    }
+    // The first press starts at the layout that is in use.
+    var next = Model.movedCursor(cursorZones, cursorZone, cursorIndex, dx, dy)
+      || Model.movedCursor(cursorZones, "library", libraryView.currentIndex, dx, dy)
+    cursorZone = next.zone
+    cursorIndex = next.index
+    var section = cursorSection()
+    reveal(section ? section.itemAt(cursorZone, cursorIndex)
+      : ({ profile: profileButton, scope: scopeRow, places: canvas })[cursorZone])
+  }
+
+  function activateCursor() {
+    if (menuOpen) menu.activate()
+    else if (cursorZone === "profile") openProfileMenu()
+    else if (cursorZone === "scope") pickScope(scopes[cursorIndex].value)
+    else if (cursorZone === "places") selectSlot(canvas.reading[cursorIndex])
+    else {
+      var section = cursorSection()
+      if (section) section.activate(cursorZone, cursorIndex)
+    }
+  }
+
+  function deleteAtCursor() {
+    if (menuOpen) return
+    if (cursorZone === "apps") apps.release(apps.items[cursorIndex])
+    else if (cursorZone === "title" || (cursorZone === "library" && cursorIndex === libraryView.currentIndex)) {
+      if (layoutTitle.canDelete) layoutTitle.deleteRequested()
+    }
+  }
+
+  function reveal(item) {
+    if (!item) return
+    var view = scroller.contentItem
+    var margin = Style.spacing.xxl
+    var top = item.mapToItem(content, 0, 0).y
+    var lowest = Math.max(0, content.implicitHeight - scroller.height)
+    if (top - margin < view.contentY) view.contentY = Math.max(0, top - margin)
+    else if (top + item.height + margin > view.contentY + scroller.height) {
+      view.contentY = Math.min(lowest, top + item.height + margin - scroller.height)
+    }
+  }
+
+  // Hyprland gives the keyboard to a window when the visible workspace gets
+  // another layout, and the next key goes to that window. So the panel holds the
+  // keyboard while a command runs and for a moment after it, in the same way as
+  // when it opens.
+  function holdKeyboard(busy) {
+    if (!opened) return
+    panel.focusPrimed = false
+    if (!busy) panel.beginFocusPrime()
+  }
+
+  // The keys go back to the panel, unless another text field has them by now.
+  function takeKeys() {
+    Qt.callLater(function() {
+      if (root.opened && !keyCatcher.blocked) keyCatcher.forceActiveFocus()
+    })
+  }
+
+  // Up or down out of the search field.
+  function leaveSearch(down) {
+    cursorZone = "search"
+    cursorIndex = 0
+    keyCatcher.forceActiveFocus()
+    moveCursor(0, down ? 1 : -1)
   }
 
   // Recomputed on purpose rather than bound to `config`: a drag rewrites the
@@ -237,6 +383,8 @@ Panel {
   property var caughtHere: []
   property var slotApps: []
   property var appRows: ({ rows: [], hidden: 0 })
+  property var caughtRows: []
+  property int reviewCount: 0
   property var missingApps: []
 
   // Launches whose window has not turned up yet, and the classes that were
@@ -269,7 +417,7 @@ Panel {
   // whatever has a window open. Desktop entries come first so an app the
   // machine knows keeps its readable name and its launch command, and a bare
   // window class is only used for something with no entry at all.
-  property var appCatalog: []
+  property var appCatalog: Model.catalogIndex([])
   property var appNames: ({})
 
   function rebuildCatalog() {
@@ -287,12 +435,12 @@ Panel {
       var match = String(entry.startupClass || "")
       if (match.length === 0 || match.indexOf("@@") !== -1) match = String(entry.id || "")
       if (match.length === 0) continue
-      // Each parsed argument is quoted, so a URL or a path with shell syntax in
-      // it runs as one literal argument. The raw `execString` is never used:
-      // it is unparsed text that the shell would interpret.
-      var command = Model.shellCommandFromArgs(entry.command)
+      // The arguments go to the model as a list. It quotes each one, so a URL
+      // or a path with shell syntax in it runs as one literal argument. The raw
+      // `Exec` line only helps to recognize what an older release saved.
       out.push({
-        match: match, name: String(entry.name || match), command: command,
+        id: String(entry.id || ""), match: match, name: String(entry.name || match),
+        args: Model.argumentList(entry.command), exec: String(entry.execString || ""),
         terminal: entry.runInTerminal === true, running: false
       })
       names[match] = String(entry.name || match)
@@ -308,10 +456,8 @@ Panel {
         delete open[out[i].match]
       }
     }
-    for (var cls in open) {
-      out.push({ match: cls, name: cls, command: "", terminal: false, running: true })
-    }
-    appCatalog = out
+    for (var cls in open) out.push({ match: cls, name: cls, running: true })
+    appCatalog = Model.catalogIndex(out)
     appNames = names
   }
 
@@ -342,12 +488,8 @@ Panel {
   function keepOverflowPlaces() {
     var layout = selectedLayout
     if (!canKeepOverflowPlaces || canvas.dragging) return
-    var windows = selectedWindowCount
-    editSelectedLayout(function(draft) {
-      var shape = Model.growForCount(draft.weights, draft.cells, draft.overflow, windows)
-      draft.weights = shape.weights
-      draft.cells = shape.cells
-    })
+    var grown = Model.growForCount(layout.weights, layout.cells, layout.overflow, selectedWindowCount)
+    reshape(Model.resizedShape(layout, selectedWindowCount, grown.weights, grown.cells))
   }
 
   function refreshAppState() {
@@ -374,7 +516,15 @@ Panel {
       labelled.push(names)
     }
     slotApps = labelled
-    appRows = Model.searchApps(config, selectedWorkspace, appCatalog, appQuery, 6)
+    var found = Model.searchApps(config, selectedWorkspace, appCatalog, appQuery, 6)
+    for (var r = 0; r < found.rows.length; r++) {
+      if (found.rows[r].elsewhere !== "") found.rows[r].where = formatElsewhereWorkspace(found.rows[r].elsewhere)
+    }
+    appRows = found
+    caughtRows = caughtHere.map(function(rule) {
+      return { match: rule.match, name: appNameFor(rule.match), slots: rule.slots }
+    })
+    reviewCount = Model.pinsToReview(config, selectedWorkspace, appCatalog).length
     missingApps = Model.missingApps(config, selectedWorkspace, appCatalog,
       windowsByWorkspace[String(selectedWorkspace)], tiledWindowsByWorkspace[String(selectedWorkspace)])
   }
@@ -382,7 +532,7 @@ Panel {
   onAppQueryChanged: refreshAppState()
   onSelectedWorkspaceChanged: {
     refreshAppState()
-    if (appEditor) appEditor.opened = false
+    apps.editor.opened = false
   }
   onRunningAppsChanged: {
     rebuildCatalog()
@@ -410,11 +560,12 @@ Panel {
     || focusedWorkspaceKey
   readonly property string focusedLayoutId: workspaceLayoutId(focusedWorkspaceKey,
     workspaceMonitors[focusedWorkspaceKey])
-  readonly property var focusedLayout: Model.findLayout(config, focusedLayoutId)
+  // Its name and its picture, also for a layout of Hyprland.
+  readonly property var focusedEntry: libraryEntry(focusedLayoutId)
   readonly property string activeProfileName: profile ? profile.name : ""
-  onActiveProfileNameChanged: if (appEditor) appEditor.opened = false
+  onActiveProfileNameChanged: apps.editor.opened = false
   readonly property bool managingFocused: Model.isWorkspaceManaged(config, focusedWorkspaceKey,
-    workspaceMonitors[focusedWorkspaceKey]) && !Model.isBuiltin(focusedLayoutId)
+    workspaceMonitors[focusedWorkspaceKey])
 
   function workspaceLayoutId(workspace, monitor) {
     if (Model.isWorkspaceManaged(config, workspace, monitor)) {
@@ -600,17 +751,19 @@ Panel {
   readonly property int overviewBlockBase: hasMonitorBlocks
     ? focusedMonitorBlock * Model.MONITOR_SLOTS : 0
 
-  readonly property var library: {
-    var out = [
-      { id: "dwindle", name: "Dwindle", builtin: true, thumb: { weights: [50, 50], overflow: "last" } },
-      { id: "master", name: "Master", builtin: true, thumb: { weights: [62, 38], overflow: "last" } },
-      { id: "scrolling", name: "Scroll", builtin: true, thumb: { weights: [40, 40, 20], overflow: "extend" } }
-    ]
-    for (var i = 0; i < layouts.length; i++) {
-      out.push({ id: layouts[i].id, name: layouts[i].name, builtin: false, thumb: layouts[i] })
+  readonly property var stripChips: {
+    var out = []
+    for (var i = 0; i < workspaceRow.length; i++) {
+      var id = workspaceLayoutId(workspaceRow[i], workspaceMonitors[workspaceRow[i]])
+      var layout = Model.findLayout(config, id)
+      var entry = layout ? null : libraryEntry(id)
+      out.push({ workspace: workspaceRow[i], label: displayWorkspaceLabel(workspaceRow[i], true),
+        layout: layout || (entry ? entry.thumb : null), builtin: !layout, windows: tiledCounts[workspaceRow[i]] || 0 })
     }
     return out
   }
+
+  readonly property var library: Model.layoutLibrary(config)
 
   function libraryEntry(id) {
     for (var i = 0; i < library.length; i++) {
@@ -781,14 +934,20 @@ Panel {
     // A search, an aimed slot and an open menu are all about the moment they
     // were made in. Reopening the panel should not resume someone else's
     // half-finished sentence.
-    menuSlot = 0
+    closeSlotMenu()
     selectedSlot = 0
-    appQuery = ""
-    appSearch.text = ""
-    appEditor.opened = false
+    apps.clearSearch()
+    apps.editor.opened = false
+    cursorZone = ""
     if (opened) {
+      // A pick for all workspaces is a rare one, and it takes choices away. So
+      // it does not wait here for the next visit.
+      assignTarget = "workspace"
       workspacePinned = false
       if (focusedWorkspaceKey !== "") selectedWorkspace = focusedWorkspaceKey
+      scroller.contentItem.contentY = 0
+      Shared.refresh()
+      rebuildPins()
       refreshCounts()
       refreshAppState()
     }
@@ -811,9 +970,15 @@ Panel {
   function selectWorkspace(id) {
     selectedWorkspace = id
     workspacePinned = id !== focusedWorkspaceKey
+    // The next pick is for this workspace, and not for all of them.
+    pickScope("workspace")
+  }
+
+  function pickScope(target) {
+    assignTarget = target
     selectedSlot = 0
-    menuSlot = 0
     armedDelete = ""
+    closeSlotMenu()
   }
 
   // ------------------------------------------------------------- edit paths
@@ -848,52 +1013,36 @@ Panel {
   }
 
   // A drag: update in memory, push the spec to Hyprland, write nothing. The
-  // canvas and the real windows move together and the disk stays quiet.
-  function stageWeights(weights) {
+  // canvas and the real windows move together and the disk stays quiet. The
+  // places keep their numbers, so no window jumps while the divider moves.
+  function stageShape(weights, cells) {
     if (!selectedLayout) return
     var sourceId = selectedLayout.id
+    var shape = Model.resizedShape(selectedLayout, selectedWindowCount, weights, cells)
     var edited = sourceId
     store.stage(function(draft) {
       edited = root.forkPreset(draft, sourceId)
-      for (var i = 0; i < draft.layouts.length; i++) {
-        if (draft.layouts[i].id === edited) draft.layouts[i].weights = weights
-      }
+      Model.applyShape(draft, edited, shape, root.workspaceMonitors)
     })
     sync.preview(Model.findLayout(store.config, edited))
   }
 
-  // The same path for a cross-grain drag: one slot's parts, staged in memory
-  // and pushed to Hyprland, written on release like any other drag.
+  function stageWeights(weights) {
+    if (selectedLayout) stageShape(weights, selectedLayout.cells)
+  }
+
+  // The same path for a cross-grain drag: one slot's parts.
   function stageCells(slot, parts) {
     if (!selectedLayout) return
-    var sourceId = selectedLayout.id
-    var edited = sourceId
-    store.stage(function(draft) {
-      edited = root.forkPreset(draft, sourceId)
-      for (var i = 0; i < draft.layouts.length; i++) {
-        if (draft.layouts[i].id !== edited) continue
-        var shape = Model.shapeSetCell(draft.layouts[i].weights, draft.layouts[i].cells, slot, parts)
-        draft.layouts[i].cells = shape.cells
-      }
-    })
-    sync.preview(Model.findLayout(store.config, edited))
+    stageShape(selectedLayout.weights,
+      Model.shapeSetCell(selectedLayout.weights, selectedLayout.cells, slot, parts).cells)
   }
 
   // And the third level: the divider inside a divided part.
   function stagePieces(slot, part, pieces) {
     if (!selectedLayout) return
-    var sourceId = selectedLayout.id
-    var edited = sourceId
-    store.stage(function(draft) {
-      edited = root.forkPreset(draft, sourceId)
-      for (var i = 0; i < draft.layouts.length; i++) {
-        if (draft.layouts[i].id !== edited) continue
-        var shape = Model.shapeSetPiece(draft.layouts[i].weights, draft.layouts[i].cells,
-          slot, part, pieces)
-        draft.layouts[i].cells = shape.cells
-      }
-    })
-    sync.preview(Model.findLayout(store.config, edited))
+    stageShape(selectedLayout.weights,
+      Model.shapeSetPiece(selectedLayout.weights, selectedLayout.cells, slot, part, pieces).cells)
   }
 
   // Release: persist. The service picks the file change up and re-emits the
@@ -906,14 +1055,29 @@ Panel {
     sync.sync()
   }
 
+  // A new shape for the layout on the canvas, from one of the Model functions
+  // for it. False when there is no room for the edit, or nothing to change.
+  function reshape(shape) {
+    if (!selectedLayout || !Model.changesShape(selectedLayout, shape)) return false
+    var sourceId = selectedLayout.id
+    store.mutate(function(draft) {
+      Model.applyShape(draft, root.forkPreset(draft, sourceId), shape, root.workspaceMonitors)
+    })
+    refreshAppState()
+    sync.sync()
+    return true
+  }
+
   function editSelectedLayout(change) {
     if (!selectedLayout) return
     var sourceId = selectedLayout.id
+    // A click on the choice in use changes nothing. It must not turn a preset
+    // into a copy.
+    var trial = JSON.parse(JSON.stringify(selectedLayout))
+    change(trial)
+    if (JSON.stringify(trial) === JSON.stringify(selectedLayout)) return
     store.mutate(function(draft) {
-      var id = root.forkPreset(draft, sourceId)
-      for (var i = 0; i < draft.layouts.length; i++) {
-        if (draft.layouts[i].id === id) change(draft.layouts[i])
-      }
+      change(Model.findLayout(draft, root.forkPreset(draft, sourceId)))
     })
     refreshAppState()
     sync.sync()
@@ -924,8 +1088,18 @@ Panel {
   function assignWorkspaceLayout(workspace, layoutId) {
     store.mutate(function(draft) {
       var target = Model.findProfile(draft, draft.activeProfile)
-      if (!target) return
-      target.assignments[String(workspace)] = layoutId
+      if (target) Model.claimLayout(draft, target, { target: "workspace", workspace: workspace,
+        workspaceMonitors: root.workspaceMonitors }, layoutId)
+    })
+    refreshAppState()
+    sync.sync()
+  }
+
+  // The workspace drops its own choice and follows its monitor or the profile.
+  function inheritWorkspace(workspace) {
+    store.mutate(function(draft) {
+      var target = Model.findProfile(draft, draft.activeProfile)
+      if (target) delete target.assignments[String(workspace)]
     })
     refreshAppState()
     sync.sync()
@@ -941,8 +1115,9 @@ Panel {
 
   Connections {
     target: sync
+    function onFollowed(document) { store.save(document) }
     function onWorkspacesRenamed(renames) {
-      var next = Model.renamedWorkspaces(root.config, renames)
+      var next = sync.leads ? Model.renamedWorkspaces(root.config, renames) : null
       if (next) store.save(next)
       if (renames[root.selectedWorkspace]) root.selectedWorkspace = renames[root.selectedWorkspace]
     }
@@ -955,7 +1130,7 @@ Panel {
       else if (selectedWorkspace === to) selectedWorkspace = from
       // Omarchy's Super+L files are keyed by number too, and would put the
       // old layouts back on the next press. The next press recreates them.
-      toggles.forget([from, to])
+      Shared.tell("forgetToggles", [from, to])
       // Hyprland announces a renumbering as `changeworkspaceid`, which
       // Quickshell does not follow, so its view of the two numbers is stale:
       // the wrong monitors, a focused workspace that no longer exists, and
@@ -978,10 +1153,10 @@ Panel {
   }
 
   // The one place a pin is written. Everything a pin remembers that the caller
-  // did not mention is carried over — the readable name, and the command that
-  // produced its window. Losing the command silently unlaunches the app: no
-  // desktop entry mentions `omarchy.wsl.nvim`, so nothing else knows how to
-  // start it, and the workspace quietly has nothing to open.
+  // did not mention is carried over — the readable name, and what opens its
+  // window. Losing that silently unlaunches the app: no desktop entry mentions
+  // `omarchy.wsl.nvim`, so nothing else knows how to start it, and the
+  // workspace quietly has nothing to open.
   function writePin(draft, match, changes) {
     var target = Model.findProfile(draft, draft.activeProfile)
     if (!target) return
@@ -992,9 +1167,8 @@ Panel {
       slots: changes.slots !== undefined ? changes.slots : (previous.slots || [])
     }
     var name = changes.name || previous.name || ""
-    var command = changes.command || previous.command || ""
     if (name !== "") pin.name = name
-    if (command !== "") pin.command = command
+    Model.carryLauncher(previous, pin)
     var group = changes.group !== undefined ? changes.group : previous.group
     if (group > 0) pin.group = group
     target.pins[match] = Model.normalizePin(pin)
@@ -1023,6 +1197,8 @@ Panel {
 
   function assignLayout(layoutId) {
     store.mutate(function(draft) { root.claim(draft, layoutId) })
+    selectedSlot = 0
+    armedDelete = ""
     sync.sync()
   }
 
@@ -1087,8 +1263,7 @@ Panel {
       next.sort(function(a, b) { return a - b })
       root.writeCatch(draft, id, clean, next, label || "")
     })
-    appQuery = ""
-    appSearch.text = ""
+    apps.clearSearch()
     refreshAppState()
     sync.sync()
   }
@@ -1123,8 +1298,7 @@ Panel {
       }
       root.writePin(draft, clean, { workspace: workspace, slots: next, name: label || "" })
     })
-    appQuery = ""
-    appSearch.text = ""
+    apps.clearSearch()
     refreshAppState()
     sync.sync()
     // The rule only catches windows that open from here on, so collect the
@@ -1144,20 +1318,30 @@ Panel {
 
   function editAppPin(match) {
     var pin = profile && profile.pins ? profile.pins[match] : null
-    appEditor.edit(match, pin, pin ? pin.workspace : selectedWorkspace, selectedSlot)
-    Qt.callLater(function() {
-      if (appEditor.opened) scroller.contentItem.contentY = Math.max(0,
-        Math.min(appEditor.y, content.implicitHeight - scroller.height))
-    })
+    var review = pin !== null && pin !== undefined
+      && Model.pinLauncher({ match: match, command: pin.command || "", reviewed: pin.reviewed }, appCatalog).kind === "review"
+    apps.editor.edit(match, pin, pin ? pin.workspace : selectedWorkspace, selectedSlot, review)
+    Qt.callLater(function() { if (apps.editor.opened) root.reveal(apps.editor) })
   }
 
-  function saveAppPin(original, match, workspace, slots, command, name, group) {
+  // An older release saved a command where this one saves the app. If the text
+  // is what that release made from an app on this machine, the app takes its
+  // place. Every other command waits until the user reads it.
+  function rebuildPins() {
+    if (!editable || appCatalog.entries.length === 0) return
+    var next = Model.rebuiltPins(config, appCatalog)
+    if (next) store.save(next)
+  }
+
+  // `confirmed` is true when the user wrote this command or saw it and saved
+  // it. Only then does a launch run the text.
+  function saveAppPin(original, match, workspace, slots, command, name, group, confirmed) {
     if (!editable) return false
     var previous = Model.activeProfile(config).pins[original]
     var wasGrouped = previous && previous.group > 0
-    var next = Model.editedPin(config, original, match, workspace, slots, command, name, group)
+    var next = Model.editedPin(config, original, match, workspace, slots, command, name, group, confirmed)
     if (!next || !store.save(next)) return false
-    appEditor.opened = false
+    apps.editor.opened = false
     refreshAppState()
     sync.sync()
     sync.gather(match, workspace)
@@ -1171,12 +1355,12 @@ Panel {
   // the window arrives as the terminal and the pin never matches it.
   function launchCommandFor(app) {
     if (!app.terminal) return app.command
-    // Not the class the pin asks for: GTK refuses an app id without a dot, so
-    // the terminal is given a name of ours, and the pin learns it from the
-    // window that appears — along with this command, which is the only record
-    // of how such a window is made.
+    // The first launch cannot use the class the pin asks for: GTK refuses an
+    // app id without a dot. The terminal is given a name of ours, and the pin
+    // learns it from the window that appears, along with the entry that was
+    // launched. From then on the pin's own class is the one to ask for.
     return Model.terminalLaunch(terminalId,
-      Model.terminalClassFor(app.match, app.workspace, config), app.command)
+      app.windowClass || Model.terminalClassFor(app.match, app.workspace, config), app.command)
   }
 
   // Start the workspace, rather than starting apps one at a time: everything
@@ -1195,7 +1379,7 @@ Panel {
       if (command === "") continue
       waiting.push({
         match: list[i].match, name: list[i].name,
-        workspace: workspace, command: command
+        workspace: workspace, entry: list[i].entry
       })
       for (var c = 0; c < wanted; c++) {
         sync.launch(command, workspace, followNext)
@@ -1268,6 +1452,7 @@ Panel {
   // Every marked workspace, each opening only what it is short of. Apps that
   // survived into this session are left exactly where they are.
   function furnishSession() {
+    rebuildPins()
     var plan = Model.autostartPlan(config, appCatalog, windowsByWorkspace, tiledWindowsByWorkspace)
     for (var i = 0; i < plan.length; i++) root.launchMissing(plan[i].workspace, plan[i].apps, false)
   }
@@ -1301,7 +1486,7 @@ Panel {
     for (i = 0; i < pairs.length; i++) {
       var launched = ""
       for (var w = 0; w < waiting.length; w++) {
-        if (waiting[w].match === pairs[i].match) launched = waiting[w].command || ""
+        if (waiting[w].match === pairs[i].match) launched = waiting[w].entry || ""
       }
       root.rewritePin(pairs[i].match, pairs[i].become, launched)
     }
@@ -1318,7 +1503,7 @@ Panel {
   // Move a pin onto the class its windows really carry, keeping everything
   // else about it — including the readable name, which is all that would be
   // left of "Discord" once the class becomes a Chromium app id.
-  function rewritePin(from, to, command) {
+  function rewritePin(from, to, entry) {
     if (from === to) return
     var workspace = ""
     store.mutate(function(draft) {
@@ -1326,17 +1511,10 @@ Panel {
       if (!target || !target.pins || !target.pins[from]) return
       var pin = target.pins[from]
       workspace = pin.workspace
-      // The command goes with the class it produced: for a terminal app that
-      // is the only record of how to make such a window again.
-      var next = {
-        workspace: pin.workspace,
-        slots: pin.slots,
-        name: pin.name || from,
-        command: command || pin.command || "",
-        group: pin.group || 0
-      }
       delete target.pins[from]
-      root.writePin(draft, to, next)
+      // The entry goes with the class it produced: for a terminal app that is
+      // the only record of how to make such a window again.
+      target.pins[to] = Model.learnedPin(pin, from, entry)
     })
     if (workspace === "") return
     refreshAppState()
@@ -1346,34 +1524,59 @@ Panel {
     sync.gather(to, workspace)
   }
 
-  // A tile is numbered by the order it fills, which is not where it sits: in a
-  // 25/50/25 the centre fills first. Editing the shape means editing the slot
-  // at that *position*, so the two have to be mapped.
-  function slotPosition(slot) {
-    var positions = Model.rectSlotPositions(selectedLayout, canvas.drawnCount)
-    var at = positions[slot - 1]
-    return at === undefined ? -1 : at
-  }
-
   function openSlotMenu(slot, x, y) {
-    var point = canvas.mapToItem(keyCatcher, x, y)
-    menuX = point.x
-    menuY = point.y
-    menuWorkspace = ""
+    showMenuAt(canvas.mapToItem(keyCatcher, x, y))
     menuSlot = slot
   }
 
   function openWorkspaceMenu(workspace, item, x, y) {
-    var point = item.mapToItem(keyCatcher, x, y)
+    showMenuAt(item.mapToItem(keyCatcher, x, y))
+    menuWorkspace = workspace
+  }
+
+  function openProfileMenu() {
+    showMenuAt(profileButton.mapToItem(keyCatcher, profileButton.width, profileButton.height + Style.spacing.xs))
+    armedDelete = ""
+    menuProfiles = true
+  }
+
+  // A menu takes the arrow keys and Escape, also from a text field.
+  function showMenuAt(point) {
+    closeSlotMenu()
     menuX = point.x
     menuY = point.y
-    menuSlot = 0
-    menuWorkspace = workspace
+    keyCatcher.forceActiveFocus()
   }
 
   function closeSlotMenu() {
     menuSlot = 0
     menuWorkspace = ""
+    menuProfiles = false
+  }
+
+  function runMenu(key) {
+    if (menuProfiles) runProfileMenu(key)
+    else if (menuWorkspace !== "") runWorkspaceMenu(key)
+    else runSlotMenu(key)
+  }
+
+  function runProfileMenu(key) {
+    // The menu stays open for the second press of a delete.
+    if (key === "restore" || key === "delete") {
+      if (key === "restore" && root.armDelete("restore")) root.restoreDefaults()
+      else if (key === "delete" && root.armDelete("profile:" + activeProfileName)) deleteProfile(activeProfileName)
+      else return
+      closeSlotMenu()
+      return
+    }
+    closeSlotMenu()
+    if (key.indexOf("profile:") === 0) selectProfile(key.slice(8))
+    else if (key === "new") {
+      profileInput.text = Model.uniqueProfileName(config, "profile")
+      creatingProfile = true
+      profileInput.forceActiveFocus()
+      profileInput.selectAll()
+    }
   }
 
   function runWorkspaceMenu(key) {
@@ -1381,6 +1584,7 @@ Panel {
     closeSlotMenu()
     if (workspace === "") return
     if (key === "handback") resetWorkspace(workspace)
+    else if (key === "inherit") inheritWorkspace(workspace)
     else if (key === "capture") captureWorkspace(workspace)
     else if (key === "clearapps") clearWorkspaceApps(workspace)
     else if (key.indexOf("swap:") === 0) swapWorkspaces(workspace, key.slice(5))
@@ -1400,15 +1604,15 @@ Panel {
     })
   }
 
-  // One workspace back to Hyprland's own tiling, without touching the rest:
-  // the layout goes, and so do the apps that were sent here, because a pin
-  // pointing at a slot of a layout that is gone is just a surprise waiting.
+  // One workspace back to Omarchy, without touching the rest: the layout goes,
+  // and so do the apps that were sent here, because a pin pointing at a slot of
+  // a layout that is gone is just a surprise waiting.
   function resetWorkspace(workspace) {
     var key = String(workspace)
     store.mutate(function(draft) {
       var target = Model.findProfile(draft, draft.activeProfile)
       if (!target) return
-      target.assignments[key] = key.indexOf("name:") === 0 ? "hyprland" : "dwindle"
+      Model.releaseWorkspace(draft, target, key, root.workspaceMonitors[key])
       if (target.pins) {
         for (var match in target.pins) {
           if (target.pins[match].workspace === key) delete target.pins[match]
@@ -1474,15 +1678,15 @@ Panel {
     if (String(selectedWorkspace) === key) assignTarget = "workspace"
     refreshAppState()
     sync.sync()
+    sync.arrangeWindows(key, shot.windows)
   }
 
   function runSlotMenu(key) {
     var slot = menuSlot
-    var at = slotPosition(slot)
     closeSlotMenu()
     if (key === "add") {
       selectedSlot = slot
-      appSearch.forceActiveFocus()
+      focusSearch()
       return
     }
     if (key === "clear") {
@@ -1509,107 +1713,64 @@ Panel {
       sync.sync()
       return
     }
-    if (at < 0) return
-    editSelectedLayout(function(layout) {
-      var shape = null
-      if (key === "along") shape = Model.shapeSplitAlong(layout.weights, layout.cells, at, 2)
-      else if (key === "across") shape = Model.shapeSplitAcross(layout.weights, layout.cells, at, 2)
-      else if (key === "merge") shape = Model.shapeMerge(layout.weights, layout.cells, at)
-      else if (key === "remove") shape = Model.shapeRemoveSlot(layout.weights, layout.cells, at)
-      else if (key === "even") shape = { weights: Model.evenWeights(layout.weights.length), cells: layout.cells }
-      if (!shape) return
-      layout.weights = shape.weights
-      layout.cells = shape.cells
-    })
-
-    // A split is usually the first half of a thought: the place is new and
-    // empty, so aim at it and take the search focus. The app that belongs
-    // there is the next thing on the user's mind.
-    if (key === "along" || key === "across") aimNewPlace(key, at)
-  }
-
-  // Which tile the split just created. Splitting along the grain puts a new
-  // slot after the one that was cut, so it is the first tile at that position;
-  // splitting across leaves the slot where it is and adds a part at its end,
-  // so it is the last tile at the old position.
-  function aimNewPlace(key, at) {
-    var positions = Model.rectSlotPositions(selectedLayout, canvas.drawnCount)
-    var wanted = key === "along" ? at + 1 : at
-    var found = -1
-    for (var i = 0; i < positions.length; i++) {
-      if (positions[i] !== wanted) continue
-      found = i
-      if (key === "along") break
-    }
-    if (found < 0) return
-    selectedSlot = found + 1
-    appSearch.forceActiveFocus()
+    if (key === "merge") reshape(Model.mergePlaces(selectedLayout, slot))
+    else if (key === "remove") reshape(Model.removePlace(selectedLayout, slot))
+    else splitPlace(slot, key)
   }
 
   // A place carried onto the edge of another: the target is cut in two, the
-  // carried apps take the half by the edge, and the place they came from is
-  // gone — its room shared out. Shape and pins move together, because the
-  // place numbers the pins are written in are about to change.
+  // carried place is the half by the edge, and the room that it came from is
+  // shared out. It keeps its number, so its window and its apps come along.
   function dropPlace(from, to, edge) {
-    if (!selectedLayout) return
-    var sourceId = selectedLayout.id
-    var workspace = String(selectedWorkspace)
-    store.mutate(function(draft) {
-      var id = root.forkPreset(draft, sourceId)
-      var layout = Model.findLayout(draft, id)
-      var target = Model.findProfile(draft, draft.activeProfile)
-      if (!layout || !target) return
-      var moved = Model.movePlaceInto(layout, target.pins, workspace, from, to, edge)
-      if (!moved) return
-      // The catches on this layout are place numbers too, and the drop has
-      // just moved every one of them.
-      var rules = target.catches ? target.catches[id] : null
-      if (rules) {
-        var caught = Model.movedCatches(layout, rules, from, to, edge)
-        if (caught) target.catches[id] = caught
-      }
-      layout.weights = moved.weights
-      layout.cells = moved.cells
-      target.pins = moved.pins
-    })
     selectedSlot = 0
-    refreshAppState()
-    sync.sync()
+    reshape(Model.movePlace(selectedLayout, from, to, edge, selectedWindowCount))
   }
 
-  // Cut the place under the cursor, from the buttons on the tile itself. The
-  // menu runs the same two operations; this is the shortcut for the edit that
-  // gets made most.
+  // Cut the place under the cursor in two, from the buttons on the tile or from
+  // its menu. "along" is side by side in a layout of columns.
+  //
+  // A split is usually the first half of a thought: the place is new and empty,
+  // so aim at it and take the search focus. The app that belongs there is the
+  // next thing on the user's mind. The new place has the last number.
   function splitPlace(slot, direction) {
-    var at = slotPosition(slot)
-    if (at < 0) return
-    editSelectedLayout(function(layout) {
-      var shape = direction === "across"
-        ? Model.shapeSplitAcross(layout.weights, layout.cells, at, 2)
-        : Model.shapeSplitAlong(layout.weights, layout.cells, at, 2)
-      layout.weights = shape.weights
-      layout.cells = shape.cells
-    })
-    aimNewPlace(direction, at)
+    if (!reshape(Model.splitPlace(selectedLayout, slot, direction, selectedWindowCount))) return
+    selectedSlot = Model.totalCells(selectedLayout.cells)
+    focusSearch()
   }
 
-  // Carry one tile onto another and the two places exchange their apps. The
-  // windows follow on the next re-tile of that workspace, which is immediate
-  // when you are looking at it.
+  // Carry one tile onto another and the two places exchange what is in them:
+  // the apps that belong there, or else the two windows. Neither is a change of
+  // the layout. Only an empty place without an app is: the next window has to
+  // go there first, so the two places trade their numbers.
   function swapPlaces(from, to) {
     var workspace = String(selectedWorkspace)
     var layoutId = selectedLayoutId
-    store.mutate(function(draft) {
-      var target = Model.findProfile(draft, draft.activeProfile)
-      if (!target) return
-      target.pins = Model.swappedPins(target.pins, workspace, from, to)
-      var rules = target.catches ? target.catches[layoutId] : null
-      if (rules) target.catches[layoutId] = Model.swappedCatches(rules, from, to)
+    var claimed = pinnedHere.concat(caughtHere).some(function(entry) {
+      return entry.slots.indexOf(from) !== -1 || entry.slots.indexOf(to) !== -1
     })
+    if (claimed) {
+      store.mutate(function(draft) {
+        var target = Model.findProfile(draft, draft.activeProfile)
+        if (!target) return
+        target.pins = Model.swappedPins(target.pins, workspace, from, to)
+        var rules = target.catches ? target.catches[layoutId] : null
+        if (rules) target.catches[layoutId] = Model.swappedCatches(rules, from, to)
+      })
+      refreshAppState()
+      sync.sync()
+    } else if (Math.max(from, to) <= selectedWindowCount) {
+      sync.swapWindows(workspace, from, to)
+    } else {
+      reshape(Model.swappedNumbers(selectedLayout, from, to))
+    }
     if (selectedSlot === from) selectedSlot = to
     else if (selectedSlot === to) selectedSlot = from
-    refreshAppState()
-    sync.sync()
+  }
+
+  function focusSearch() {
+    apps.focusSearch()
+    // On a small screen the field is below what the panel shows.
+    Qt.callLater(function() { root.reveal(apps.itemAt("search", 0)) })
   }
 
   // Clicking a tile aims at that slot; clicking it again stops aiming. The
@@ -1617,7 +1778,7 @@ Panel {
   // gesture rather than two.
   function selectSlot(slot) {
     selectedSlot = (selectedSlot === slot) ? 0 : Math.min(slot, Model.MAX_SLOTS)
-    if (selectedSlot > 0) appSearch.forceActiveFocus()
+    if (selectedSlot > 0) focusSearch()
   }
 
   // Clicking an app writes whichever kind of claim the Apps row is aimed at.
@@ -1627,31 +1788,28 @@ Panel {
     else pinApp(match, name)
   }
 
-  // Enter in the search field takes the first row that is not already pinned
-  // here — the app you were typing towards, or the query itself.
+  // Enter in the search field takes the first row that it can change: the app
+  // you were typing towards, or the query itself. An app that is already where
+  // it goes is not one of them, or Enter would take its place away.
   function acceptAppSearch() {
-    var rows = appRows.rows
-    for (var i = 0; i < rows.length; i++) {
-      if (!rows[i].pinned) {
-        claimApp(rows[i].match, rows[i].name)
-        return
-      }
-    }
-  }
-
-  function addSlot() {
-    editSelectedLayout(function(layout) {
-      var shape = Model.shapeAddSlot(layout.weights, layout.cells)
-      layout.weights = shape.weights
-      layout.cells = shape.cells
+    if (appQuery === "") return
+    var slot = selectedSlot
+    var row = appRows.rows.find(function(row) {
+      if (catching) return !caughtHere.some(function(rule) {
+        return rule.match === row.match && rule.slots.indexOf(slot) !== -1
+      })
+      return !row.pinned || (slot > 0 && row.slots.indexOf(slot) === -1)
     })
+    if (row) claimApp(row.match, row.name)
   }
 
-  function removeSlot() {
-    editSelectedLayout(function(layout) {
-      var shape = Model.shapeRemoveSlot(layout.weights, layout.cells, layout.weights.length - 1)
-      layout.weights = shape.weights
-      layout.cells = shape.cells
+  // One column more or less. A grid has a number of columns and no sizes, and 0
+  // means that the number follows the open windows.
+  function stepColumns(step) {
+    if (!selectedLayout) return
+    if (selectedLayout.kind !== "grid") reshape(Model.steppedShape(selectedLayout, step))
+    else editSelectedLayout(function(layout) {
+      layout.gridColumns = Math.max(0, Math.min(Model.MAX_SLOTS, layout.gridColumns + step))
     })
   }
 
@@ -1661,27 +1819,10 @@ Panel {
     })
   }
 
-  function toggleUnderfill() {
-    // A split slot has no sensible way to grow, so the layout holds whatever
-    // this says. The button is hidden in that case; the key follows it rather
-    // than quietly writing a setting with no effect.
-    if (!selectedLayout || Model.totalCells(selectedLayout.cells) > selectedLayout.weights.length) return
-    editSelectedLayout(function(layout) {
-      layout.underfill = layout.underfill === "hold" ? "rescale" : "hold"
-    })
-  }
-
-  function cycleOverflow() {
-    var order = ["last", "first", "extend"]
-    editSelectedLayout(function(layout) {
-      layout.overflow = order[(order.indexOf(layout.overflow) + 1) % order.length]
-    })
-  }
-
-  function resetWeights() {
-    editSelectedLayout(function(layout) {
-      layout.weights = Model.evenWeights(layout.weights.length)
-    })
+  function evenOut() {
+    if (!selectedLayout) return
+    var even = Model.shapeEven(selectedLayout.weights, selectedLayout.cells)
+    reshape(Model.resizedShape(selectedLayout, 0, even.weights, even.cells))
   }
 
   // ---------------------------------------------------------------- library
@@ -1712,31 +1853,16 @@ Panel {
     sync.sync()
   }
 
-  // Point the current target at a layout inside a draft document. The three
-  // targets are three answers to the same question — this workspace, this
-  // screen, everywhere — so claiming one clears the more specific ones under
-  // it, which would otherwise overrule the choice and make it look inert.
+  // Point the current target at a layout inside a draft document.
   function claim(draft, id) {
     var target = Model.findProfile(draft, draft.activeProfile)
     if (!target) return
-    if (root.assigningAll) {
-      target.fallback = id
-      target.manageNamed = true
-      target.assignments = {}
-      target.monitors = {}
-      return
-    }
-    if (root.assigningMonitor) {
-      var monitor = root.selectedMonitor
-      if (monitor === "") return
-      if (!target.monitors) target.monitors = ({})
-      target.monitors[monitor] = id
-      for (var workspace in root.workspaceMonitors) {
-        if (root.workspaceMonitors[workspace] === monitor) delete target.assignments[workspace]
-      }
-      return
-    }
-    target.assignments[String(root.selectedWorkspace)] = id
+    Model.claimLayout(draft, target, {
+      target: root.assignTarget,
+      workspace: root.selectedWorkspace,
+      monitor: root.selectedMonitor,
+      workspaceMonitors: root.workspaceMonitors
+    }, id)
   }
 
   function deleteLayout(id) {
@@ -1753,7 +1879,9 @@ Panel {
   }
 
   function renameLayout(name) {
-    editSelectedLayout(function(layout) { layout.name = name })
+    var clean = Model.sanitizeName(name, "")
+    if (!selectedLayout || clean === "" || clean === selectedLayout.name) return
+    editSelectedLayout(function(layout) { layout.name = clean })
   }
 
   // --------------------------------------------------------------- profiles
@@ -1778,7 +1906,6 @@ Panel {
       draft.activeProfile = unique
     })
     creatingProfile = false
-    newProfileDraft = ""
     sync.sync()
   }
 
@@ -1795,12 +1922,13 @@ Panel {
   }
 
   // The way back from an experiment that went sideways: the shipped preset
-  // library, one profile, every workspace handed back to Hyprland. It resets
+  // library, one profile, every workspace handed back to Omarchy. It resets
   // the plugin's own document only — the generated Lua and the loader line stay
   // put, so this is a reset rather than a half-uninstall.
   function restoreDefaults() {
     store.save(Model.defaultConfig())
     assignTarget = "workspace"
+    selectedSlot = 0
     armedDelete = ""
     creatingProfile = false
     sync.sync()
@@ -1897,7 +2025,7 @@ Panel {
 
   Process {
     id: captureProcess
-    command: ["hyprctl", "-j", "clients"]
+    command: ["sh", "-c", "hyprctl -j clients && printf '\\036' && hyprctl -j monitors"]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
@@ -1905,8 +2033,8 @@ Panel {
         root.captureFor = ""
         if (workspace === "") return
         try {
-          var clients = JSON.parse(text)
-          root.applyCapture(Model.captureClients(clients, workspace), workspace)
+          var reply = text.split("\u001e")
+          root.applyCapture(Model.captureClients(JSON.parse(reply[0]), workspace, JSON.parse(reply[1])), workspace)
         } catch (error) {
           // A workspace with nothing tiled on it has nothing to capture.
         }
@@ -1922,7 +2050,7 @@ Panel {
     interval: 2500
     repeat: false
     running: !root.autostartDone && store.ready && sync.applied && !sync.swapping && !terminalProbe.running
-      && root.appCatalog.length > 0
+      && root.appCatalog.entries.length > 0
     onTriggered: autostartClaim.running = true
   }
 
@@ -1958,16 +2086,9 @@ Panel {
   ConfigStore {
     id: store
     // A hand-edit of the JSON, or a profile switch from another monitor's copy
-    // of this panel, arrives here as a revision bump.
-    onRevisionChanged: syncTimer.restart()
-  }
-
-  OmarchyToggleFollow {
-    id: toggles
-    config: store.config
-    workspaceMonitors: sync.liveWorkspaceMonitors
-    active: store.ready && sync.workspacesReady && !sync.swapping
-    onFollowed: function(document) { store.save(document) }
+    // of this panel, arrives here as a revision bump. A drag has its own path to
+    // Hyprland until the release saves it.
+    onRevisionChanged: if (!canvas.dragging) sync.refresh()
   }
 
   HyprlandSync {
@@ -1975,26 +2096,12 @@ Panel {
     config: store.config
     active: store.ready
     sourceToken: store.sourceToken
-    workspaceIds: root.workspaceRow
-    workspaceMonitors: root.workspaceMonitors
-    manageLoader: true
+    onBusyChanged: root.holdKeyboard(busy)
+    onRan: root.holdKeyboard(false)
   }
-
-  // Coalesce: a save writes the file, the watcher re-reads it, and the revision
-  // bumps twice for one edit. Waiting a beat collapses that into one round-trip.
-  Timer {
-    id: syncTimer
-    interval: 180
-    repeat: false
-    onTriggered: if (store.ready) sync.sync()
-  }
-
-  // A workspace moved to another screen may resolve to a different layout.
-  onWorkspaceMonitorsChanged: if (store.ready) syncTimer.restart()
 
   Component.onCompleted: {
     if (!workspacePinned && focusedWorkspaceKey !== "") selectedWorkspace = focusedWorkspaceKey
-    sync.ensureLoader()
     rebuildCatalog()
     refreshAppState()
   }
@@ -2064,26 +2171,25 @@ Panel {
       ids.sort(Model.compareWorkspaceKeys)
       for (var i = 0; i < ids.length; i++) {
         var key = String(ids[i])
-        var id = Model.layoutIdForWorkspace(root.config, ids[i], root.workspaceMonitors[key])
+        var layout = Model.findLayout(root.config, root.workspaceLayoutId(key, root.workspaceMonitors[key]))
         var focused = ids[i] === root.globalFocusedWorkspaceKey
-        if (Model.isBuiltin(id) && Model.pinsForWorkspace(root.config, ids[i]).length === 0 && !focused) {
-          continue
-        }
+        if (!layout && Model.pinsForWorkspace(root.config, ids[i]).length === 0 && !focused) continue
         out.push((focused ? "* " : "  ") +
-          Model.statusLine(root.config, ids[i], root.workspaceMonitors[key]))
+          Model.statusLine(root.config, ids[i], root.workspaceMonitors[key], root.workspaceNames))
       }
       return out.join("\n")
     }
 
     function workspace(id: string): string {
-      var key = Model.workspaceKey(id)
+      var key = root.commandWorkspace(id)
       if (key === null) return "workspace " + id + " is out of range"
-      return Model.statusLine(root.config, key, root.workspaceMonitors[key])
+      return Model.statusLine(root.config, key, root.workspaceMonitors[key], root.workspaceNames)
     }
 
     function json(): string {
       return JSON.stringify(
-        Model.stateJson(root.config, root.workspaceMonitors, root.allWorkspaceIds, root.monitorBlocks), null, 2)
+        Model.stateJson(root.config, root.workspaceMonitors, root.allWorkspaceIds, root.monitorBlocks,
+          root.appCatalog), null, 2)
     }
 
     function profiles(): string {
@@ -2106,30 +2212,27 @@ Panel {
       var out = []
       for (var i = 0; i < root.library.length; i++) {
         var entry = root.library[i]
-        var layout = Model.findLayout(root.config, entry.id)
-        out.push(entry.id + "\t" + entry.name +
-          (layout ? "\t" + Model.describeLayout(layout) : "\tHyprland"))
+        out.push(entry.id + "\t" + entry.name + "\t" + (entry.id === Model.UNMANAGED ? "Omarchy decides"
+          : (entry.builtin ? "Hyprland" : Model.describeLayout(entry.thumb))))
       }
       return out.join("\n")
     }
 
     function set(workspace: string, layout: string): string {
       if (!root.editable) return store.lastError || "Wait for the layout update, then retry"
-      var id = Model.workspaceKey(workspace)
+      var id = root.commandWorkspace(workspace)
       if (id === null) return "workspace " + workspace + " is out of range"
-      if (!Model.findLayout(root.config, layout) && !Model.isBuiltin(layout)) {
-        return "no layout called " + layout
-      }
+      if (!root.libraryEntry(layout)) return "no layout called " + layout
       root.assignWorkspaceLayout(id, layout)
-      return "workspace " + id + " uses " + layout
+      return "workspace " + root.commandLabel(id) + (layout === Model.UNMANAGED ? " handed back to Omarchy" : " uses " + layout)
     }
 
     function reset(workspace: string): string {
       if (!root.editable) return store.lastError || "Wait for the layout update, then retry"
-      var id = Model.workspaceKey(workspace)
+      var id = root.commandWorkspace(workspace)
       if (id === null) return "workspace " + workspace + " is out of range"
       root.resetWorkspace(id)
-      return "workspace " + id + " handed back to Hyprland"
+      return "workspace " + root.commandLabel(id) + " handed back to Omarchy"
     }
 
     // Two workspaces trade numbers, windows and all. Answers once Hyprland has
@@ -2149,27 +2252,28 @@ Panel {
     function pin(app: string, workspace: string, slots: string): string {
       if (!root.editable) return store.lastError || "Wait for the layout update, then retry"
       var match = Model.normalizeAppMatch(app)
-      var id = Model.workspaceKey(workspace)
+      var id = root.commandWorkspace(workspace)
       if (match === null) return "no app given"
       if (id === null) return "workspace " + workspace + " is out of range"
       var places = Model.parseSlots(slots)
       root.setPin(match, id, places)
-      return match + " opens on workspace " + id +
-        (places.length > 0 ? " in slot " + places.join(",") : "")
+      return match + " opens on workspace " + root.commandLabel(id) +
+        (places.length > 0 ? " in place " + places.join(", ") : "")
     }
 
     function pincommand(app: string, workspace: string, slots: string, command: string): string {
       if (!root.editable) return store.lastError || "Wait for the layout update, then retry"
       var match = Model.normalizeAppMatch(app)
-      var id = Model.workspaceKey(workspace)
+      var id = root.commandWorkspace(workspace)
       if (id === null) return "workspace " + workspace + " is out of range"
       var error = Model.pinEditorError(root.config, match, app, command, slots, 0)
       if (error !== "") return error
       var previous = Model.activeProfile(root.config).pins[match] || {}
-      if (!root.saveAppPin(match, match, id, slots, command, previous.name || "", previous.group || 0)) {
+      if (!root.saveAppPin(match, match, id, slots, command, previous.name || "", previous.group || 0, true)) {
         return "Cannot save the app pin"
       }
-      return match + " opens on workspace " + id + " with the saved command"
+      return match + " opens on workspace " + root.commandLabel(id) +
+        (command.trim() === "" ? " with the launcher of the installed app" : " with the saved command")
     }
 
     function unpin(app: string): string {
@@ -2193,29 +2297,35 @@ Panel {
       var places = Model.parseSlots(slots)
       root.setCatch(target.id, match, places)
       if (places.length === 0) return target.name + " no longer keeps a place for " + match
-      return target.name + " keeps slot " + places.join(",") + " for " + match
+      return target.name + " keeps place " + places.join(", ") + " for " + match
     }
 
     function capture(workspace: string): string {
       if (!root.editable) return store.lastError || "Wait for the layout update, then retry"
-      var id = Model.workspaceKey(workspace)
+      var id = root.commandWorkspace(workspace)
       if (id === null) return "workspace " + workspace + " is out of range"
       root.captureWorkspace(id)
-      return "captured workspace " + id
+      return "captured workspace " + root.commandLabel(id)
     }
 
     function launch(workspace: string): string {
       if (!root.editable) return store.lastError || "Wait for the layout update, then retry"
-      var id = Model.workspaceKey(workspace)
+      var id = root.commandWorkspace(workspace)
       if (id === null) return "workspace " + workspace + " is out of range"
       root.requestLaunch(id, root.followLaunches)
-      return "start requested for workspace " + id
+      var out = ["start requested for workspace " + root.commandLabel(id)]
+      // These stay shut until the user looks at the text an older release left.
+      var review = Model.pinsToReview(root.config, id, root.appCatalog)
+      for (var i = 0; i < review.length; i++) {
+        out.push("review the launch command of " + review[i].match + ": " + review[i].command)
+      }
+      return out.join("\n")
     }
 
     function group(app: string, workspace: string, count: string): string {
       if (!root.editable) return store.lastError || "Wait for the layout update, then retry"
       var match = Model.normalizeAppMatch(app)
-      var id = Model.workspaceKey(workspace)
+      var id = root.commandWorkspace(workspace)
       if (id === null) return "workspace " + workspace + " is out of range"
       var pin = Model.activeProfile(root.config).pins[match] || { slots: [] }
       var error = Model.pinEditorError(root.config, match, app, pin.command || "", pin.slots.join(","), count)
@@ -2310,114 +2420,51 @@ Panel {
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
-      blocked: profileInput.activeFocus || nameInput.activeFocus || appSearch.activeFocus || appEditor.editing
+      // A text field gets its keys first, or a letter would move the cursor. A
+      // field that is hidden can still have the focus, and it does not count.
+      blocked: apps.editing || layoutTitle.renaming || (root.creatingProfile && profileInput.activeFocus)
 
-      // Escape and Tab only. The panel is a drawing you point at: single-key
-      // shortcuts for the same edits were a second, invisible interface that
-      // had to be kept in step with the visible one, and they never reached a
-      // layer-shell surface reliably anyway.
       onCloseRequested: {
         if (root.menuOpen) root.closeSlotMenu()
-        else if (appEditor.opened) appEditor.close()
+        else if (apps.editor.opened) apps.editor.close()
         else if (root.selectedSlot > 0) root.selectedSlot = 0
         else if (root.armedDelete !== "") root.armedDelete = ""
         else if (root.creatingProfile) root.creatingProfile = false
         else root.close()
       }
-
       onTabRequested: function(direction) { root.switchPanel(direction) }
+      onMoveRequested: function(dx, dy) { root.moveCursor(dx, dy) }
+      onActivateRequested: root.activateCursor()
+      onDeleteRequested: root.deleteAtCursor()
 
-      // The panel is taller than a laptop screen once a workspace has a few
-      // apps pinned to it, and KeyboardPanel clamps the card to what fits, so
-      // the overflow has to be scrollable rather than simply cut off.
-      // The slot menu lives outside the scroll view, above it, so it is not
-      // clipped by the content and does not slide away under the cursor.
-      MouseArea {
-        anchors.fill: parent
-        visible: root.menuOpen
-        acceptedButtons: Qt.LeftButton | Qt.RightButton
-        onPressed: root.closeSlotMenu()
-        z: 10
-      }
-
-      Rectangle {
-        id: slotMenu
-        visible: root.menuOpen
-        z: 11
-        // Kept inside the panel: a menu opened near the right edge would
-        // otherwise hang off it.
-        x: Math.max(0, Math.min(root.menuX, parent.width - width))
-        y: Math.max(0, Math.min(root.menuY, parent.height - height))
-        width: Math.min(parent.width, Style.space(220))
-        height: Math.min(parent.height, menuColumn.implicitHeight + Style.spacing.xs * 2)
-        radius: Style.cornerRadius
-        color: Commons.Color.popups.background
-        border.width: 1
-        border.color: Util.alpha(root.fg, 0.25)
-
-        Flickable {
-          anchors.fill: parent
-          anchors.margins: Style.spacing.xs
-          contentWidth: width
-          contentHeight: menuColumn.implicitHeight
-          flickableDirection: Flickable.VerticalFlick
-          boundsBehavior: Flickable.StopAtBounds
-          clip: true
-
-          Column {
-            id: menuColumn
-            width: parent.width
-
-            Text {
-              width: parent.width
-              visible: root.menuItems.length === 0
-              horizontalAlignment: Text.AlignHCenter
-              textFormat: Text.PlainText
-              text: "Nothing to do here"
-              color: Util.alpha(root.fg, 0.5)
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-            }
-
-            Repeater {
-              model: root.menuItems.length
-
-              Rectangle {
-                id: menuRow
-                required property int index
-
-                readonly property var modelData: root.menuItems[menuRow.index]
-
-                width: parent.width
-                height: Style.space(26)
-                color: menuHover.hovered ? Util.alpha(root.accent, 0.18) : "transparent"
-
-                Text {
-                  anchors.left: parent.left
-                  anchors.leftMargin: Style.spacing.sm
-                  anchors.verticalCenter: parent.verticalCenter
-                  textFormat: Text.PlainText
-                  text: menuRow.modelData.label
-                  color: root.fg
-                  font.family: Style.font.family
-                  font.pixelSize: Style.font.bodySmall
-                }
-
-                HoverHandler { id: menuHover }
-
-                MouseArea {
-                  anchors.fill: parent
-                  cursorShape: Qt.PointingHandCursor
-                  onClicked: root.menuWorkspace !== ""
-                    ? root.runWorkspaceMenu(menuRow.modelData.key)
-                    : root.runSlotMenu(menuRow.modelData.key)
-                }
-              }
-            }
-          }
+      // The pointer and the keyboard do not both have a highlight. Only a
+      // pointer that moves counts, not one that rests on the panel.
+      HoverHandler {
+        property real lastX: -1
+        property real lastY: -1
+        onPointChanged: {
+          var moved = lastX >= 0 && (point.position.x !== lastX || point.position.y !== lastY)
+          lastX = point.position.x
+          lastY = point.position.y
+          if (moved) root.cursorZone = ""
         }
       }
 
+      PanelMenu {
+        id: menu
+        anchors.fill: parent
+        z: 10
+        opened: root.menuOpen
+        origin: Qt.point(root.menuX, root.menuY)
+        items: root.menuItems
+        foreground: root.fg
+        accent: root.accent
+        onPicked: function(key) { root.runMenu(key) }
+        onDismissed: root.closeSlotMenu()
+      }
+
+      // The panel is taller than a small screen once a workspace has apps, and
+      // KeyboardPanel limits the card to what fits. So the rest has to scroll.
       QQC.ScrollView {
         id: scroller
         anchors.fill: parent
@@ -2426,8 +2473,8 @@ Panel {
         QQC.ScrollBar.vertical.policy: content.implicitHeight > scroller.height
           ? QQC.ScrollBar.AsNeeded : QQC.ScrollBar.AlwaysOff
 
-        // Only grab flicks when there is something to scroll; otherwise a
-        // stray drag inside the canvas would rubber-band the whole panel.
+        // Only take flicks when there is something to scroll. Otherwise a drag
+        // on the canvas moves the whole panel.
         Binding {
           target: scroller.contentItem
           property: "interactive"
@@ -2440,17 +2487,22 @@ Panel {
           width: scroller.availableWidth
           spacing: Style.spacing.xxl
 
-          // ------------------------------------------------------- header
+          // Search results, and the fields of an app, come in below what is on
+          // screen. Follow them for as long as the user types there.
+          onImplicitHeightChanged: {
+            if (apps.editor.opened) root.reveal(apps.editor)
+            else if (root.appQuery !== "") root.reveal(apps)
+          }
 
           Item {
             width: parent.width
-            height: title.implicitHeight
+            height: Math.max(title.implicitHeight, profileButton.implicitHeight)
 
             Text {
               id: title
-              textFormat: Text.PlainText
               anchors.left: parent.left
               anchors.verticalCenter: parent.verticalCenter
+              textFormat: Text.PlainText
               text: "Workspace Layout"
               color: root.fg
               font.family: Style.font.family
@@ -2458,18 +2510,36 @@ Panel {
               font.bold: true
             }
 
-            Text {
-              textFormat: Text.PlainText
+            Button {
+              id: profileButton
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
-              text: root.activeProfileName
-              color: Util.alpha(root.fg, 0.55)
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
+              foreground: root.fg
+              accent: root.accent
+              fontSize: Style.font.caption
+              horizontalPadding: Style.spacing.lg
+              verticalPadding: Style.spacing.xs
+              text: "Profile: " + root.activeProfileName + " \u25be"
+              tooltipText: "Switch, add or delete a profile"
+              hasCursor: root.cursorZone === "profile"
+              onClicked: root.openProfileMenu()
+              CursorRing {}
             }
           }
 
-          // --------------------------------------------------- workspaces
+          TextField {
+            id: profileInput
+            width: parent.width
+            visible: root.creatingProfile
+            maximumLength: 40
+            foreground: root.fg
+            accent: root.accent
+            placeholderText: "Name of the new profile"
+            Accessible.name: placeholderText
+            onAccepted: root.createProfile(text)
+            onVisibleChanged: if (!visible) root.takeKeys()
+            Keys.onEscapePressed: root.creatingProfile = false
+          }
 
           Text {
             width: parent.width
@@ -2485,974 +2555,230 @@ Panel {
             wrapMode: Text.WrapAnywhere
           }
 
-          Flow {
+          WorkspaceStrip {
+            id: strip
             width: parent.width
-            spacing: Style.spacing.xs
-
-            Repeater {
-              model: root.workspaceRow
-
-              Rectangle {
-                id: chip
-                required property string modelData
-
-                readonly property bool selected: modelData === root.selectedWorkspace
-                readonly property bool focused: modelData === root.focusedWorkspaceKey
-                readonly property string layoutId: root.workspaceLayoutId(modelData,
-                  root.workspaceMonitors[String(modelData)])
-                readonly property var layout: Model.findLayout(root.config, layoutId)
-                readonly property int windows: {
-                  var value = root.tiledCounts[String(modelData)]
-                  return value === undefined ? 0 : value
-                }
-
-                readonly property string chipLabel: root.displayWorkspaceLabel(modelData, true)
-
-                width: modelData.indexOf("name:") === 0 || chipLabel.length > 2
-                  ? Math.max(Style.space(42), Math.min(Style.space(78), Style.space(8) * chipLabel.length + Style.space(10)))
-                  : Style.space(34)
-                height: Style.space(40)
-                radius: Style.cornerRadius
-                color: selected ? Util.alpha(root.accent, 0.18) : Util.alpha(root.fg, 0.04)
-                border.width: 1
-                border.color: selected
-                  ? Util.alpha(root.accent, 0.9)
-                  : Util.alpha(root.fg, chipHover.hovered ? 0.4 : 0.12)
-
-                Behavior on color { ColorAnimation { duration: 90 } }
-
-                Column {
-                  anchors.centerIn: parent
-                  spacing: Style.spacing.xxs
-
-                  LayoutThumb {
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    width: Style.space(22)
-                    height: Style.space(14)
-                    layout: chip.layout
-                    stroke: chip.selected ? root.accent : root.fg
-                    // An unmanaged workspace still shows a shape, just a quiet
-                    // one — it is running a Hyprland built-in, not nothing.
-                    strength: chip.layout ? 1.0 : 0.35
-                    filled: chip.windows > 0
-                  }
-
-                  Text {
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    textFormat: Text.PlainText
-                    text: chip.chipLabel
-                    width: chip.width - Style.space(8)
-                    horizontalAlignment: Text.AlignHCenter
-                    elide: Text.ElideRight
-                    color: chip.selected ? root.fg : Util.alpha(root.fg, chip.focused ? 0.85 : 0.5)
-                    font.family: Style.font.family
-                    font.pixelSize: Style.font.caption
-                    font.bold: chip.focused
-                  }
-                }
-
-                HoverHandler { id: chipHover }
-
-                MouseArea {
-                  anchors.fill: parent
-                  cursorShape: Qt.PointingHandCursor
-                  // Picking a workspace goes there. Editing a layout you cannot
-                  // see is guesswork, and the windows move under the cursor as
-                  // you drag — which is only worth anything if you are looking
-                  // at them.
-                  acceptedButtons: Qt.LeftButton | Qt.RightButton
-                  onClicked: function(mouse) {
-                    root.selectWorkspace(chip.modelData)
-                    // Right-click is about the workspace itself: hand it back,
-                    // capture it, clear its apps.
-                    if (mouse.button === Qt.RightButton) {
-                      root.openWorkspaceMenu(chip.modelData, chip, mouse.x, mouse.y)
-                      return
-                    }
-                    if (root.bar) root.bar.run(root.focusCommandFor(chip.modelData))
-                    root.workspacePinned = false
-                  }
-                }
-              }
+            chips: root.stripChips
+            selected: root.selectedWorkspace
+            focused: root.focusedWorkspaceKey
+            foreground: root.fg
+            accent: root.accent
+            cursorZone: root.cursorZone
+            cursorIndex: root.cursorIndex
+            // Picking a workspace goes there. A layout is edited by watching the
+            // windows move, so they have to be in view.
+            onPicked: function(workspace) {
+              root.selectWorkspace(workspace)
+              if (root.bar) root.bar.run(root.focusCommandFor(workspace))
+              root.workspacePinned = false
+            }
+            onMenuRequested: function(workspace, chip, x, y) {
+              root.selectWorkspace(workspace)
+              root.openWorkspaceMenu(workspace, chip, x, y)
             }
           }
 
-          // ------------------------------------------------------- canvas
+          // What a pick is for, then the layouts. They come before the canvas,
+          // so a pick does not move them away from the pointer.
+          Column {
+            width: parent.width
+            spacing: Style.spacing.md
+
+            Segments {
+              id: scopeRow
+              width: parent.width
+              fill: true
+              options: root.scopes
+              value: root.assignTarget
+              foreground: root.fg
+              accent: root.accent
+              cursorIndex: root.cursorZone === "scope" ? root.cursorIndex : -1
+              onPicked: function(value) { root.pickScope(value) }
+            }
+
+            Text {
+              width: parent.width
+              visible: text !== ""
+              textFormat: Text.PlainText
+              text: root.scopeNote
+              color: Util.alpha(root.fg, 0.6)
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
+
+            LayoutLibrary {
+              id: libraryView
+              width: parent.width
+              entries: root.library
+              current: root.selectedLayoutId
+              captureTip: "Make a layout from the open windows of workspace "
+                + root.displayWorkspaceLabel(root.selectedWorkspace, false)
+              foreground: root.fg
+              accent: root.accent
+              cursorZone: root.cursorZone
+              cursorIndex: root.cursorIndex
+              onPicked: function(id) { root.assignLayout(id) }
+              onNewRequested: root.newLayout()
+              onCaptureRequested: root.captureWorkspace(root.selectedWorkspace)
+            }
+          }
 
           Column {
             width: parent.width
             spacing: Style.spacing.sm
 
+            LayoutTitle {
+              id: layoutTitle
+              width: parent.width
+              name: root.titleName
+              source: root.titleSource
+              editable: root.selectedLayout !== null
+              canDelete: root.selectedLayout !== null && root.layouts.length > 1
+              armed: root.armedDelete === "layout:" + root.selectedLayoutId
+              canInherit: root.canInherit
+              foreground: root.fg
+              accent: root.accent
+              cursorZone: root.cursorZone
+              cursorIndex: root.cursorIndex
+              onRenamed: function(name) { root.renameLayout(name) }
+              onInheritRequested: root.inheritWorkspace(root.selectedWorkspace)
+              onDuplicateRequested: root.duplicateLayout()
+              onDeleteRequested: {
+                if (root.armDelete("layout:" + root.selectedLayoutId)) root.deleteLayout(root.selectedLayoutId)
+              }
+              onDismissed: root.takeKeys()
+            }
+
             LayoutCanvas {
               id: canvas
               width: parent.width
-              height: Math.min(Style.space(200), Math.round(width / root.screenAspect))
+              height: implicitHeight
+              visible: root.selectedLayout !== null
               layout: root.selectedLayout
               windowCount: root.selectedWindowCount
               editable: root.selectedLayout !== null && root.selectedLayout.kind !== "grid"
               selectedSlot: root.selectedSlot
+              cursorPlace: root.cursorZone === "places" ? canvas.reading[root.cursorIndex] || 0 : 0
               slotApps: root.slotApps
               foreground: root.fg
               accent: root.accent
               aspect: root.screenAspect
-              visible: root.selectedLayout !== null
 
               onWeightsChanged: function(weights) { root.stageWeights(weights) }
+              onCellWeightsChanged: function(slot, parts) { root.stageCells(slot, parts) }
+              onPieceWeightsChanged: function(slot, part, pieces) { root.stagePieces(slot, part, pieces) }
               onCommitted: root.commitLayout()
               onSlotClicked: function(slot) { root.selectSlot(slot) }
-            onSlotMenuRequested: function(slot, x, y) { root.openSlotMenu(slot, x, y) }
-            onCellWeightsChanged: function(slot, parts) { root.stageCells(slot, parts) }
-            onPieceWeightsChanged: function(slot, part, pieces) { root.stagePieces(slot, part, pieces) }
-            onPlacesSwapped: function(from, to) { root.swapPlaces(from, to) }
-            onSplitRequested: function(slot, direction) { root.splitPlace(slot, direction) }
-            onPlaceDropped: function(from, to, edge) { root.dropPlace(from, to, edge) }
+              onSlotMenuRequested: function(slot, x, y) { root.openSlotMenu(slot, x, y) }
+              onPlacesSwapped: function(from, to) { root.swapPlaces(from, to) }
+              onSplitRequested: function(slot, direction) { root.splitPlace(slot, direction) }
+              onPlaceDropped: function(from, to, edge) { root.dropPlace(from, to, edge) }
             }
 
-            // A workspace on a Hyprland built-in has nothing to edit, so say what
-            // is running and how to take it over rather than showing a dead canvas.
+            Text {
+              width: parent.width
+              visible: root.selectedLayout !== null
+              textFormat: Text.PlainText
+              text: {
+                if (!root.selectedLayout) return ""
+                if (canvas.hint !== "" && !canvas.dragging) return canvas.hint
+                var shape = Model.describeLayout(root.selectedLayout)
+                if (canvas.dragging) return shape + "  ·  " + canvas.hint
+                var windows = root.selectedWindowCount
+                return shape + "  ·  " + (windows === 0 ? "no windows" : (windows === 1 ? "1 window" : windows + " windows"))
+              }
+              color: Util.alpha(root.fg, 0.55)
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              elide: Text.ElideRight
+            }
+
+            // Omarchy or Hyprland tiles here, so there is no shape to edit.
             Rectangle {
               width: parent.width
-              height: Math.min(Style.space(200), Math.round(width / root.screenAspect))
+              height: emptyText.implicitHeight + Style.spacing.xxl * 2
               visible: root.selectedLayout === null
               radius: Style.cornerRadius
               color: Util.alpha(root.fg, 0.04)
               border.width: 1
               border.color: Util.alpha(root.fg, 0.12)
 
-              Column {
-                anchors.centerIn: parent
-                spacing: Style.spacing.sm
-
-                Text {
-                  anchors.horizontalCenter: parent.horizontalCenter
-                  textFormat: Text.PlainText
-                  text: {
-                    var who = root.assigningAll
-                      ? "Workspaces default to"
-                      : (root.assigningMonitor
-                        ? root.selectedMonitor + " defaults to"
-                        : "Workspace " + root.displayWorkspaceLabel(root.selectedWorkspace, false) + " uses")
-                    return who + " Hyprland's " + root.selectedLayoutId
-                  }
-                  color: Util.alpha(root.fg, 0.7)
-                  font.family: Style.font.family
-                  font.pixelSize: Style.font.body
-                }
-
-                Text {
-                  anchors.horizontalCenter: parent.horizontalCenter
-                  textFormat: Text.PlainText
-                  text: "Pick a layout below to take it over"
-                  color: Util.alpha(root.fg, 0.45)
-                  font.family: Style.font.family
-                  font.pixelSize: Style.font.caption
-                }
-              }
-            }
-
-            Text {
-              width: parent.width
-              // Nothing to say about a workspace running one of Hyprland's own
-              // layouts, and an empty line is still a line.
-              visible: text !== ""
-              textFormat: Text.PlainText
-              text: {
-                if (!root.selectedLayout) return ""
-                var windows = root.selectedWindowCount
-                var parts = [
-                  Model.describeLayout(root.selectedLayout),
-                  root.assigningAll
-                    ? "default everywhere"
-                    : (windows === 1 ? "1 window" : windows + " windows")
-                ]
-                if (canvas.dragging) parts.push("hold Shift for free drag")
-                else parts.push("drag a divider, or carry a tile onto another")
-                return parts.join("  ·  ")
-              }
-              color: Util.alpha(root.fg, 0.5)
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-              elide: Text.ElideRight
-            }
-          }
-
-          // ------------------------------------------------- shape controls
-
-          Column {
-            width: parent.width
-            spacing: Style.spacing.sm
-            visible: root.selectedLayout !== null
-
-            Row {
-              spacing: Style.spacing.sm
-              height: Style.spacing.controlHeight
-
-              PanelActionButton {
-                anchors.verticalCenter: parent.verticalCenter
-                enabled: root.selectedLayout !== null && root.selectedLayout.weights.length > 1
-                foreground: root.fg
-                iconText: "\u2212"
-                tooltipText: "Remove a slot"
-                onClicked: root.removeSlot()
-              }
-
               Text {
-                anchors.verticalCenter: parent.verticalCenter
-                textFormat: Text.PlainText
-                // A floor, not a width. "2 cols" is short enough that a fixed
-                // box keeps the two stepper buttons still while the count
-                // changes; "2 cols \u00b7 3 places" is several times wider than
-                // any such box, and a Text that is centred in a box too small
-                // for it overflows both ends and prints straight over them.
-                width: Math.max(Style.space(58), implicitWidth)
+                id: emptyText
+                anchors.centerIn: parent
+                width: parent.width - Style.spacing.xxl * 2
                 horizontalAlignment: Text.AlignHCenter
-                text: {
-                  if (!root.selectedLayout) return ""
-                  var slots = root.selectedLayout.weights.length
-                  var label = slots + (root.selectedLayout.orientation === "rows" ? " rows" : " cols")
-                  var places = Model.totalCells(root.selectedLayout.cells)
-                  return places > slots ? label + " \u00b7 " + places + " places" : label
-                }
-                color: root.fg
+                textFormat: Text.PlainText
+                text: root.selectedLayoutId === Model.UNMANAGED
+                  ? "Omarchy decides here, and Super + L changes the layout. Pick a layout above to set your own sizes."
+                  : "Hyprland has no sizes to set for this layout. Pick a layout after Monocle to set your own."
+                color: Util.alpha(root.fg, 0.6)
                 font.family: Style.font.family
                 font.pixelSize: Style.font.bodySmall
-              }
-
-              PanelActionButton {
-                anchors.verticalCenter: parent.verticalCenter
-                enabled: root.selectedLayout !== null
-                  && root.selectedLayout.weights.length < Model.MAX_SLOTS
-                foreground: root.fg
-                iconText: "+"
-                tooltipText: "Add a slot"
-                onClicked: root.addSlot()
-              }
-
-              PanelActionButton {
-                anchors.verticalCenter: parent.verticalCenter
-                foreground: root.fg
-                iconText: "\u21c4"
-                tooltipText: "Columns or rows  (r)"
-                onClicked: root.toggleOrientation()
-              }
-
-              PanelActionButton {
-                anchors.verticalCenter: parent.verticalCenter
-                foreground: root.fg
-                iconText: "\u21ba"
-                tooltipText: "Split evenly  (0)"
-                onClicked: root.resetWeights()
+                wrapMode: Text.WordWrap
               }
             }
 
-            // Two settings that only bite at particular window counts, so they
-            // say what they do in words and wrap rather than crowd the row above.
-            Flow {
+            ShapeControls {
+              id: shapeControls
               width: parent.width
-              spacing: Style.spacing.sm
-
-              Button {
-                foreground: root.fg
-                accent: root.accent
-                bordered: true
-                fontSize: Style.font.caption
-                verticalPadding: Style.spacing.xs
-                text: {
-                  if (!root.selectedLayout) return ""
-                  if (root.selectedLayout.overflow === "extend") return "extra \u2192 new slots"
-                  if (root.selectedLayout.overflow === "first") return "extra \u2192 stack first"
-                  return "extra \u2192 stack last"
-                }
-                tooltipText: "Where windows past the last slot go  (o)"
-                onClicked: root.cycleOverflow()
-              }
-
-              Button {
-                // A split slot has no sensible way to grow — which half would
-                // take the missing window? — so the choice goes away rather
-                // than sitting there doing nothing.
-                visible: root.selectedLayout !== null
-                  && Model.totalCells(root.selectedLayout.cells) === root.selectedLayout.weights.length
-                foreground: root.fg
-                accent: root.accent
-                bordered: true
-                fontSize: Style.font.caption
-                verticalPadding: Style.spacing.xs
-                text: root.selectedLayout && root.selectedLayout.underfill === "hold"
-                  ? "fewer \u2192 keep place" : "fewer \u2192 rescale"
-                tooltipText: "With fewer windows than slots: keep the shape, or grow to fill  (f)"
-                onClicked: root.toggleUnderfill()
-              }
-
-              Text {
-                visible: root.selectedLayout !== null
-                  && Model.totalCells(root.selectedLayout.cells) > root.selectedLayout.weights.length
-                textFormat: Text.PlainText
-                text: "split slots keep their places"
-                color: Util.alpha(root.fg, 0.5)
-                font.family: Style.font.family
-                font.pixelSize: Style.font.caption
-              }
-
-              Button {
-                // The canvas is already drawing the stacked windows; this is
-                // the offer to keep them. Only ever a click — the shape is not
-                // rewritten because a window opened.
-                visible: root.canKeepOverflowPlaces
-                foreground: root.fg
-                accent: root.accent
-                bordered: true
-                fontSize: Style.font.caption
-                verticalPadding: Style.spacing.xs
-                text: "keep " + root.selectedWindowCount + " places"
-                tooltipText: "Write the extra windows into the shape, so they get dividers to drag"
-                onClicked: root.keepOverflowPlaces()
-              }
+              visible: root.selectedLayout !== null
+              layout: root.selectedLayout
+              windowCount: root.selectedWindowCount
+              canKeep: root.canKeepOverflowPlaces
+              foreground: root.fg
+              accent: root.accent
+              cursorZone: root.cursorZone
+              cursorIndex: root.cursorIndex
+              onColumnsStepped: function(step) { root.stepColumns(step) }
+              onRotateRequested: root.toggleOrientation()
+              onEvenRequested: root.evenOut()
+              onOverflowPicked: function(value) { root.editSelectedLayout(function(layout) { layout.overflow = value }) }
+              onUnderfillPicked: function(value) { root.editSelectedLayout(function(layout) { layout.underfill = value }) }
+              onKeepRequested: root.keepOverflowPlaces()
             }
           }
-
-          // --------------------------------------------------------- apps
 
           PanelSeparator { foreground: root.fg }
 
-          Item {
-            width: parent.width
-            height: appsHeader.implicitHeight
-
-            PanelSectionHeader {
-              id: appsHeader
-              anchors.left: parent.left
-              anchors.verticalCenter: parent.verticalCenter
-              foreground: root.fg
-              text: root.selectedSlot > 0 ? "Apps \u2192 slot " + root.selectedSlot : "Apps"
-            }
-
-            Text {
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-              textFormat: Text.PlainText
-              text: {
-                if (root.selectedSlot > 0) return "click the slot again to stop aiming"
-                var said = []
-                if (root.pinnedHere.length > 0) {
-                  said.push(root.pinnedHere.length + " pinned to workspace " +
-                    root.displayWorkspaceLabel(root.selectedWorkspace, false))
-                }
-                if (root.caughtHere.length > 0 && root.selectedLayout) {
-                  said.push(root.caughtHere.length + " caught by " + root.selectedLayout.name)
-                }
-                if (said.length === 0) return "click a slot above, or search"
-                return said.join(", ")
-              }
-              color: Util.alpha(root.fg, 0.55)
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-            }
-          }
-
-          // Which kind of claim a click makes. Only offered once a place is
-          // aimed at, because a catch is a place and nothing else — there is no
-          // "catch it somewhere on this workspace" — and only on a layout of
-          // our own, since a built-in never runs the code that reads it.
-          //
-          // A Row, not a Flow: the label anchors itself to the middle of the
-          // buttons beside it, and a Flow refuses to lay out anything that
-          // anchors — silently, apart from one warning at load.
-          Row {
-            width: parent.width
-            spacing: Style.spacing.sm
-            visible: root.selectedSlot > 0 && root.selectedLayout !== null
-              && !Model.isBuiltin(root.selectedLayoutId)
-
-            Text {
-              anchors.verticalCenter: parent.verticalCenter
-              textFormat: Text.PlainText
-              text: "Keep the place for it on"
-              color: Util.alpha(root.fg, 0.5)
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-            }
-
-            Button {
-              foreground: root.fg
-              accent: root.accent
-              bordered: true
-              fontSize: Style.font.caption
-              verticalPadding: Style.spacing.xs
-              text: "Workspace " + root.displayWorkspaceLabel(root.selectedWorkspace, false)
-              selected: !root.catching
-              tooltipText: "Move the app here and give it this place"
-              onClicked: root.pinTarget = "workspace"
-            }
-
-            Button {
-              foreground: root.fg
-              accent: root.accent
-              bordered: true
-              fontSize: Style.font.caption
-              verticalPadding: Style.spacing.xs
-              text: root.selectedLayout ? root.selectedLayout.name : ""
-              selected: root.catching
-              tooltipText: "Give it this place on every workspace running " +
-                (root.selectedLayout ? root.selectedLayout.name : "this layout") +
-                ", and move nothing"
-              onClicked: root.pinTarget = "layout"
-            }
-          }
-
-          // One field for both jobs: it searches what is running, and whatever
-          // you type is offered as a pin of its own, so an app you have not
-          // launched yet — or a matcher written by hand — needs no second input.
-          TextField {
-            id: appSearch
-            width: parent.width
-            foreground: root.fg
-            accent: root.accent
-            placeholderText: root.selectedSlot > 0
-              ? (root.catching ? "Catch an app in slot " + root.selectedSlot
-                : "Add an app to slot " + root.selectedSlot)
-              : "Search apps, or type a window class"
-            onTextChanged: root.appQuery = text
-            onAccepted: root.acceptAppSearch()
-            Keys.onEscapePressed: {
-              text = ""
-              focus = false
-            }
-          }
-
-          Button {
-            text: "Add app command"
-            foreground: root.fg
-            accent: root.accent
-            bordered: true
-            fontSize: Style.font.caption
-            verticalPadding: Style.spacing.xs
-            onClicked: root.editAppPin("")
-          }
-
-          AppPinEditor {
-            id: appEditor
+          AppsSection {
+            id: apps
             width: parent.width
             config: root.config
+            workspaceLabel: root.displayWorkspaceLabel(root.selectedWorkspace, false)
+            layoutName: root.selectedLayout ? root.selectedLayout.name : ""
+            place: root.selectedSlot
+            canCatch: root.selectedLayout !== null
+            catching: root.catching
+            found: root.appRows
+            caught: root.caughtRows
+            missing: root.missingApps
+            reviews: root.reviewCount
+            pinned: root.pinnedHere.length
+            autostart: root.autostartHere
+            follow: root.followLaunches
+            editor.workspaceDisplay: root.displayWorkspaceLabel(editor.workspace, false)
             foreground: root.fg
             accent: root.accent
-            workspaceDisplay: root.displayWorkspaceLabel(appEditor.workspace, false)
+            cursorZone: root.cursorZone
+            cursorIndex: root.cursorIndex
+            onQueryEdited: function(text) { root.appQuery = text }
+            onAccepted: root.acceptAppSearch()
+            onSearchLeft: function(down) { root.leaveSearch(down) }
+            onTargetPicked: function(catching) { root.pinTarget = catching ? "layout" : "workspace" }
+            onClaimed: function(match, name) { root.claimApp(match, name) }
+            onEditRequested: function(match) { root.editAppPin(match) }
+            onReleased: function(match) { root.unpinApp(match) }
+            onCatchReleased: function(match) { root.setCatch(root.selectedLayoutId, match, []) }
+            onOpenRequested: root.requestLaunch(String(root.selectedWorkspace), root.followLaunches)
+            onAutostartToggled: root.toggleAutostart(root.selectedWorkspace)
+            onFollowToggled: root.toggleFollowLaunch()
             onSaved: function(original, match, workspace, slots, command, name, group) {
-              root.saveAppPin(original, match, workspace, slots, command, name, group)
+              root.saveAppPin(original, match, workspace, slots, command, name, group, true)
+              root.takeKeys()
             }
-            onCancelled: keyCatcher.forceActiveFocus()
-          }
-
-          Column {
-            width: parent.width
-            spacing: Style.spacing.xxs
-
-            Repeater {
-              model: root.appRows.rows.length
-
-              Rectangle {
-                id: appRow
-                required property int index
-
-                readonly property var modelData: root.appRows.rows[appRow.index]
-
-                readonly property bool aimed: root.selectedSlot > 0
-                  && appRow.modelData.slots.indexOf(root.selectedSlot) !== -1
-
-                width: parent.width
-                height: Style.space(28)
-                radius: Style.cornerRadius
-                color: appRow.aimed
-                  ? Util.alpha(root.accent, 0.16)
-                  : (rowHover.hovered ? Util.alpha(root.fg, 0.07) : "transparent")
-
-                HoverHandler { id: rowHover }
-
-                // Declared before the release button, which comes after it and
-                // so takes its own clicks.
-                MouseArea {
-                  anchors.fill: parent
-                  cursorShape: Qt.PointingHandCursor
-                  onClicked: root.claimApp(appRow.modelData.match, appRow.modelData.name)
-                }
-
-                Text {
-                  anchors.left: parent.left
-                  anchors.leftMargin: Style.spacing.xs
-                  anchors.right: appTail.left
-                  anchors.rightMargin: Style.spacing.xs
-                  anchors.verticalCenter: parent.verticalCenter
-                  textFormat: Text.PlainText
-                  text: appRow.modelData.literal
-                    ? "Pin \u201c" + appRow.modelData.match + "\u201d"
-                    : appRow.modelData.name
-                  color: appRow.modelData.pinned ? root.fg : Util.alpha(root.fg, 0.75)
-                  font.family: Style.font.family
-                  font.pixelSize: Style.font.bodySmall
-                  elide: Text.ElideRight
-                }
-
-                Row {
-                  id: appTail
-                  anchors.right: parent.right
-                  anchors.rightMargin: Style.spacing.xs
-                  anchors.verticalCenter: parent.verticalCenter
-                  spacing: Style.spacing.xs
-
-                  Text {
-                    anchors.verticalCenter: parent.verticalCenter
-                    textFormat: Text.PlainText
-                    text: {
-                      if (appRow.modelData.pinned) {
-                        var pin = root.profile.pins[appRow.modelData.match]
-                        if (pin && pin.group) return pin.group + (pin.group === 1 ? " tab" : " tabs")
-                        var slots = appRow.modelData.slots
-                        if (slots.length === 0) return "any slot"
-                        return (slots.length === 1 ? "slot " : "slots ") + slots.join(", ")
-                      }
-                      if (appRow.modelData.elsewhere !== "") return "on " + root.formatElsewhereWorkspace(appRow.modelData.elsewhere)
-                      if (appRow.modelData.literal) return "as typed"
-                      return appRow.modelData.running ? "open" : "installed"
-                    }
-                    color: Util.alpha(root.fg, 0.5)
-                    font.family: Style.font.family
-                    font.pixelSize: Style.font.caption
-                  }
-
-                  Button {
-                    anchors.verticalCenter: parent.verticalCenter
-                    visible: appRow.modelData.pinned
-                    text: "Edit"
-                    foreground: root.fg
-                    accent: root.accent
-                    fontSize: Style.font.caption
-                    verticalPadding: 0
-                    onClicked: root.editAppPin(appRow.modelData.match)
-                  }
-
-                  // Releasing is its own target rather than a second meaning for
-                  // clicking the row: one click should not sometimes add and
-                  // sometimes remove.
-                  Rectangle {
-                    anchors.verticalCenter: parent.verticalCenter
-                    visible: appRow.modelData.pinned
-                    width: Style.space(18)
-                    height: Style.space(18)
-                    radius: Style.cornerRadius
-                    color: releaseHover.hovered ? Util.alpha(Commons.Color.urgent, 0.25) : "transparent"
-
-                    Text {
-                      anchors.centerIn: parent
-                      textFormat: Text.PlainText
-                      text: "\u2715"
-                      color: releaseHover.hovered ? Commons.Color.urgent : Util.alpha(root.fg, 0.5)
-                      font.family: Style.font.family
-                      font.pixelSize: Style.font.caption
-                    }
-
-                    HoverHandler { id: releaseHover }
-
-                    MouseArea {
-                      anchors.fill: parent
-                      cursorShape: Qt.PointingHandCursor
-                      onClicked: root.unpinApp(appRow.modelData.match)
-                    }
-                  }
-                }
-              }
-            }
-          }
-
-          // One press starts the workspace: everything pinned here that has
-          // nothing on screen yet, each landing in its own place. Beside it,
-          // the setting that makes that press happen at login instead.
-          Flow {
-            width: parent.width
-            spacing: Style.spacing.sm
-            // Nothing to show is not the same as an empty row: a positioner
-            // skips an invisible child, and takes a gap for a visible one that
-            // happens to be empty.
-            visible: root.missingApps.length > 0 || root.pinnedHere.length > 0
-
-            Button {
-              visible: root.missingApps.length > 0
-              foreground: root.fg
-              accent: root.accent
-              bordered: true
-              fontSize: Style.font.caption
-              verticalPadding: Style.spacing.xs
-              text: {
-                var total = Model.missingCount(root.missingApps)
-                if (root.missingApps.length === 1 && total === 1) {
-                  return "\u25b8  Open " + root.missingApps[0].name
-                }
-                return "\u25b8  Open " + total + " windows"
-              }
-              tooltipText: {
-                var names = []
-                for (var i = 0; i < root.missingApps.length; i++) {
-                  var app = root.missingApps[i]
-                  names.push(app.count > 1 ? app.name + " \u00d7" + app.count : app.name)
-                }
-                return "Open on workspace " + root.displayWorkspaceLabel(root.selectedWorkspace, false) + ": " + names.join(", ")
-              }
-              onClicked: root.requestLaunch(String(root.selectedWorkspace), root.followLaunches)
-            }
-
-            Button {
-              visible: root.pinnedHere.length > 0
-              foreground: root.fg
-              accent: root.accent
-              bordered: true
-              fontSize: Style.font.caption
-              verticalPadding: Style.spacing.xs
-              text: root.followLaunches ? "opening \u2192 follow" : "opening \u2192 stay here"
-              tooltipText: root.followLaunches
-                ? "Manual launches switch to the destination workspace. Click to stay where you are."
-                : "Manual launches open silently on their workspace. Click to follow them."
-              onClicked: root.toggleFollowLaunch()
-            }
-
-            Button {
-              // Nothing pinned here, nothing for a login to open.
-              visible: root.pinnedHere.length > 0
-              foreground: root.fg
-              accent: root.accent
-              bordered: true
-              fontSize: Style.font.caption
-              verticalPadding: Style.spacing.xs
-              text: root.autostartHere ? "at login \u2192 open these" : "at login \u2192 nothing"
-              tooltipText: root.autostartHere
-                ? "Workspace " + root.displayWorkspaceLabel(root.selectedWorkspace, false) +
-                  " opens its apps by itself when you log in. Click to stop."
-                : "Open everything pinned to workspace " + root.displayWorkspaceLabel(root.selectedWorkspace, false) +
-                  " when you log in, once per session"
-              onClicked: root.toggleAutostart(root.selectedWorkspace)
-            }
-          }
-
-          Text {
-            width: parent.width
-            textFormat: Text.PlainText
-            text: {
-              if (root.appRows.hidden > 0) return root.appRows.hidden + " more — keep typing"
-              if (root.selectedSlot > 0) {
-                return "Click an app to give it slot " + root.selectedSlot +
-                  "; an app can hold several, and clicking one it holds takes it back"
-              }
-              if (root.pinnedHere.length === 0) return "Search for a running app, or type a class you have not launched yet"
-              return "Click a slot in the canvas to give one of these a place in the split"
-            }
-            color: Util.alpha(root.fg, 0.5)
-            font.family: Style.font.family
-            font.pixelSize: Style.font.caption
-            wrapMode: Text.WordWrap
-          }
-
-          // ------------------------------------------------------ library
-
-          PanelSeparator { foreground: root.fg }
-
-          Item {
-            width: parent.width
-            height: libraryHeader.implicitHeight
-
-            PanelSectionHeader {
-              id: libraryHeader
-              anchors.left: parent.left
-              anchors.verticalCenter: parent.verticalCenter
-              foreground: root.fg
-              text: "Layouts"
-            }
-
-            Row {
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-              spacing: Style.spacing.xs
-
-              PanelActionButton {
-                foreground: root.fg
-                iconText: "󰄀"
-                tooltipText: "Build a layout from the windows on workspace " + root.displayWorkspaceLabel(root.selectedWorkspace, false)
-                onClicked: root.captureWorkspace(root.selectedWorkspace)
-              }
-
-              PanelActionButton {
-                foreground: root.fg
-                iconText: "＋"
-                tooltipText: "New layout on this workspace"
-                onClicked: root.newLayout()
-              }
-
-              PanelActionButton {
-                enabled: root.selectedLayout !== null
-                foreground: root.fg
-                iconText: "󰆏"
-                tooltipText: "Duplicate this layout"
-                onClicked: root.duplicateLayout()
-              }
-
-              PanelActionButton {
-                enabled: root.selectedLayout !== null && root.layouts.length > 1
-                foreground: root.fg
-                hoverColor: Commons.Color.urgent
-                iconText: root.armedDelete === ("layout:" + root.selectedLayoutId) ? "!" : "󰩹"
-                tooltipText: root.armedDelete === ("layout:" + root.selectedLayoutId)
-                  ? "Click again to delete " + (root.selectedLayout ? root.selectedLayout.name : "")
-                  : "Delete this layout"
-                onClicked: {
-                  if (root.armDelete("layout:" + root.selectedLayoutId)) root.deleteLayout(root.selectedLayoutId)
-                }
-              }
-            }
-          }
-
-          Row {
-            width: parent.width
-            spacing: Style.spacing.xs
-
-            Text {
-              anchors.verticalCenter: parent.verticalCenter
-              textFormat: Text.PlainText
-              text: "Give it to"
-              color: Util.alpha(root.fg, 0.5)
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-            }
-
-            Button {
-              foreground: root.fg
-              accent: root.accent
-              bordered: true
-              fontSize: Style.font.caption
-              verticalPadding: Style.spacing.xs
-              text: "Workspace " + root.displayWorkspaceLabel(root.selectedWorkspace, false)
-              selected: !root.assigningAll && !root.assigningMonitor
-              tooltipText: "Only this workspace uses the layout you pick"
-              onClicked: root.assignTarget = "workspace"
-            }
-
-            Button {
-              visible: root.selectedMonitor !== ""
-              foreground: root.fg
-              accent: root.accent
-              bordered: true
-              fontSize: Style.font.caption
-              verticalPadding: Style.spacing.xs
-              text: root.selectedMonitor
-              selected: root.assigningMonitor
-              tooltipText: "Every workspace on " + root.selectedMonitor +
-                " uses the layout you pick, unless it has one of its own"
-              onClicked: root.assignTarget = "monitor"
-            }
-
-            Button {
-              foreground: root.fg
-              accent: root.accent
-              bordered: true
-              fontSize: Style.font.caption
-              verticalPadding: Style.spacing.xs
-              text: "All workspaces"
-              selected: root.assigningAll
-              tooltipText: "Every workspace uses it, clearing per-workspace and per-monitor choices"
-              onClicked: root.assignTarget = "all"
-            }
-          }
-
-          Flow {
-            width: parent.width
-            spacing: Style.spacing.xs
-
-            Repeater {
-              // A count, not the array: a drag replaces `library` on every
-              // frame, and an array model rebuilds every card with it. The
-              // thumbnails still track the drag — their bindings update — but
-              // the items survive it.
-              model: root.library.length
-
-              Rectangle {
-                id: card
-                required property int index
-
-                readonly property var modelData: root.library[card.index]
-
-                readonly property bool selected: modelData.id === root.selectedLayoutId
-
-                width: Style.space(62)
-                height: Style.space(46)
-                radius: Style.cornerRadius
-                color: selected ? Util.alpha(root.accent, 0.16) : Util.alpha(root.fg, 0.04)
-                border.width: 1
-                border.color: selected
-                  ? Util.alpha(root.accent, 0.9)
-                  : Util.alpha(root.fg, cardHover.hovered ? 0.4 : 0.12)
-
-                Behavior on color { ColorAnimation { duration: 90 } }
-
-                Column {
-                  anchors.centerIn: parent
-                  spacing: Style.spacing.xxs
-
-                  LayoutThumb {
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    width: Style.space(40)
-                    height: Style.space(22)
-                    layout: card.modelData.thumb
-                    stroke: card.selected ? root.accent : root.fg
-                    strength: card.modelData.builtin ? 0.5 : 1.0
-                  }
-
-                  Text {
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    textFormat: Text.PlainText
-                    width: Style.space(56)
-                    horizontalAlignment: Text.AlignHCenter
-                    text: card.modelData.name
-                    color: card.selected ? root.fg : Util.alpha(root.fg, 0.6)
-                    font.family: Style.font.family
-                    font.pixelSize: Style.font.caption
-                    elide: Text.ElideRight
-                  }
-                }
-
-                HoverHandler { id: cardHover }
-
-                MouseArea {
-                  anchors.fill: parent
-                  cursorShape: Qt.PointingHandCursor
-                  onClicked: root.assignLayout(card.modelData.id)
-                }
-              }
-            }
-          }
-
-          // Renaming lives next to the library because the name is what makes a
-          // layout reusable across workspaces and profiles.
-          TextField {
-            id: nameInput
-            width: parent.width
-            foreground: root.fg
-            accent: root.accent
-            visible: root.selectedLayout !== null
-            placeholderText: "Layout name"
-            text: root.selectedLayout ? root.selectedLayout.name : ""
-            onAccepted: {
-              root.renameLayout(text)
-              focus = false
-            }
-            onActiveFocusChanged: if (!activeFocus && root.selectedLayout) text = root.selectedLayout.name
-          }
-
-          // ------------------------------------------------------ profiles
-
-          PanelSeparator { foreground: root.fg }
-
-          Item {
-            width: parent.width
-            height: profileHeader.implicitHeight
-
-            PanelSectionHeader {
-              id: profileHeader
-              anchors.left: parent.left
-              anchors.verticalCenter: parent.verticalCenter
-              foreground: root.fg
-              text: "Profiles"
-            }
-
-            Row {
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-              spacing: Style.spacing.xs
-
-              PanelActionButton {
-                foreground: root.fg
-                iconText: "＋"
-                tooltipText: "New profile from this one"
-                onClicked: {
-                  root.newProfileDraft = Model.uniqueProfileName(root.config, "profile")
-                  root.creatingProfile = true
-                  profileInput.forceActiveFocus()
-                }
-              }
-
-              PanelActionButton {
-                enabled: root.config && root.config.profiles.length > 1
-                foreground: root.fg
-                hoverColor: Commons.Color.urgent
-                iconText: root.armedDelete === ("profile:" + root.activeProfileName) ? "!" : "󰩹"
-                tooltipText: root.armedDelete === ("profile:" + root.activeProfileName)
-                  ? "Click again to delete " + root.activeProfileName
-                  : "Delete this profile"
-                onClicked: {
-                  if (root.armDelete("profile:" + root.activeProfileName)) root.deleteProfile(root.activeProfileName)
-                }
-              }
-            }
-          }
-
-          Flow {
-            width: parent.width
-            spacing: Style.spacing.xs
-            visible: !root.creatingProfile
-
-            Repeater {
-              model: root.config && root.config.profiles ? root.config.profiles.length : 0
-
-              Button {
-                required property int index
-
-                readonly property var modelData: root.config.profiles[index]
-
-                foreground: root.fg
-                accent: root.accent
-                bordered: true
-                fontSize: Style.font.bodySmall
-                verticalPadding: Style.spacing.xs
-                text: modelData.name
-                selected: modelData.name === root.activeProfileName
-                onClicked: root.selectProfile(modelData.name)
-              }
-            }
-          }
-
-          TextField {
-            id: profileInput
-            width: parent.width
-            foreground: root.fg
-            accent: root.accent
-            visible: root.creatingProfile
-            placeholderText: "Profile name"
-            text: root.newProfileDraft
-            onAccepted: root.createProfile(text)
-          }
-
-          // -------------------------------------------------------- footer
-
-          PanelSeparator { foreground: root.fg }
-
-          Item {
-            width: parent.width
-            height: restoreButton.implicitHeight
-
-            // Right-aligned and quiet: it undoes everything in the panel above
-            // it, so it should be findable without inviting a stray click. Two
-            // presses to fire, like the delete buttons.
-            Button {
-              id: restoreButton
-              anchors.right: parent.right
-              foreground: root.armedRestore ? Commons.Color.urgent : Util.alpha(root.fg, 0.55)
-              accent: root.armedRestore ? Commons.Color.urgent : root.accent
-              bordered: root.armedRestore
-              fontSize: Style.font.caption
-              verticalPadding: Style.spacing.xs
-              text: root.armedRestore
-                ? "Discard all layouts and profiles?"
-                : "Restore defaults"
-              tooltipText: "Back to the shipped layouts, one profile, every workspace on Hyprland's own tiling"
-              onClicked: {
-                if (root.armDelete("restore")) root.restoreDefaults()
-              }
-            }
+            onDismissed: keyCatcher.forceActiveFocus()
           }
         }
       }

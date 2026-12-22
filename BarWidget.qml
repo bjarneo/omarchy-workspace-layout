@@ -24,18 +24,18 @@ BarWidget {
   // reads it through the bar's `moduleWidgets` to open the panel on the
   // focused monitor.
   readonly property var panelItem: panelLoader.item
-  readonly property var focusedLayout: panelLoader.item ? panelLoader.item.focusedLayout : null
-  readonly property string focusedLayoutId: panelLoader.item ? panelLoader.item.focusedLayoutId : "dwindle"
+  readonly property var focusedEntry: panelLoader.item ? panelLoader.item.focusedEntry : null
+  // Somebody chose a layout for this workspace here. If not, Omarchy decides.
   readonly property bool managing: panelLoader.item ? panelLoader.item.managingFocused === true : false
   readonly property string activeProfileName: panelLoader.item ? panelLoader.item.activeProfileName : ""
   readonly property int focusedWorkspaceId: panelLoader.item ? panelLoader.item.focusedWorkspaceId : 1
   readonly property string focusedWorkspaceLabel: panelLoader.item
     ? panelLoader.item.focusedWorkspaceLabel : String(focusedWorkspaceId)
 
-  // A workspace left on a Hyprland built-in still gets a picture, drawn faint,
-  // so the button never goes blank and the difference stays legible.
-  readonly property var iconLayout: focusedLayout
-    ? focusedLayout
+  // A workspace on a layout of Hyprland still gets a picture, but a faint one.
+  readonly property bool ownLayout: focusedEntry !== null && !focusedEntry.builtin
+  readonly property var iconLayout: focusedEntry && focusedEntry.thumb
+    ? focusedEntry.thumb
     : ({ weights: [50, 50], overflow: "last" })
 
   function togglePanel() {
@@ -80,12 +80,11 @@ BarWidget {
     anchors.fill: parent
     bar: root.bar
     tooltipText: {
-      var where = "Workspace " + root.focusedWorkspaceLabel
-      var what = root.focusedLayout
-        ? root.focusedLayout.name + " · " + Model.describeLayout(root.focusedLayout)
-        : "Hyprland " + root.focusedLayoutId
-      var who = root.activeProfileName !== "" ? " · " + root.activeProfileName : ""
-      return where + " · " + what + who
+      var parts = ["Workspace " + root.focusedWorkspaceLabel]
+      var entry = root.focusedEntry
+      if (entry) parts.push(entry.builtin ? entry.name : entry.name + " · " + Model.describeLayout(entry.thumb))
+      parts.push(root.managing ? "profile " + root.activeProfileName : "Omarchy decides")
+      return parts.join(" · ")
     }
 
     iconComponent: Component {
@@ -96,7 +95,7 @@ BarWidget {
           height: Math.round(parent.width * 0.68)
           layout: root.iconLayout
           stroke: button.foreground
-          strength: root.managing ? 1.0 : 0.45
+          strength: root.ownLayout ? 1.0 : 0.45
         }
       }
     }

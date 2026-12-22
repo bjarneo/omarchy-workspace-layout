@@ -125,6 +125,48 @@ function fillOrder(weights) {
   return index
 }
 
+// The number of each place, in reading order: slot by slot, part by part, piece
+// by piece. The first window takes place 1, and pins and catches name a place
+// by its number.
+//
+// A layout that says nothing else counts from its widest slot. An edit of the
+// shape then keeps the numbers that are there and stores them. If the numbers
+// followed the widths, a divider that makes the other column the widest would
+// make both windows trade sides in the middle of the drag.
+function placeNumbers(spec) {
+  return spec.numbers || defaultNumbers(spec.weights, spec.cells, spec.fill)
+}
+
+function defaultNumbers(weights, cells, fill) {
+  var order = fillOrder(weights)
+  if (fill === "order") order.sort(function(a, b) { return a - b })
+  var first = []
+  var next = 1
+  for (var i = 0; i < order.length; i++) {
+    first[order[i]] = next
+    next += totalCells([cells[order[i]]])
+  }
+  var out = []
+  for (var s = 0; s < weights.length; s++) {
+    for (var p = 0; p < totalCells([cells[s]]); p++) out.push(first[s] + p)
+  }
+  return out
+}
+
+// Null for a list that does not name each place once, and for one that says
+// what the layout does without it.
+function normalizeNumbers(raw, weights, cells, fill) {
+  var fallback = defaultNumbers(weights, cells, fill)
+  if (!(raw instanceof Array) || raw.length !== fallback.length) return null
+  var out = []
+  for (var i = 0; i < raw.length; i++) {
+    var number = Number(raw[i])
+    if (number !== Math.round(number) || number < 1 || number > raw.length || out.indexOf(number) !== -1) return null
+    out.push(number)
+  }
+  return out.join() === fallback.join() ? null : out
+}
+
 // Whether a layout should hold its slots in place when it is not full.
 //
 // A layout whose widest slots are all interior was drawn to put something in
@@ -227,6 +269,68 @@ function partWeight(part) {
   return (part && typeof part === "object") ? part.weight : part
 }
 
+// The row in which chips of these widths fit, one entry each: `x`, `width` and
+// `row`. Each row reaches both edges, so the strip has no ragged side. A row of
+// few chips does not: it grows by half at most, and a last row grows no more
+// than the row above it.
+function stripBoxes(widths, room, gap) {
+  var rows = []
+  var used = 0
+  for (var i = 0; i < widths.length; i++) {
+    var last = rows[rows.length - 1]
+    if (!last || used + gap + widths[i] > room) {
+      rows.push([widths[i]])
+      used = widths[i]
+    } else {
+      last.push(widths[i])
+      used += gap + widths[i]
+    }
+  }
+  var out = []
+  var stretch = 1.5
+  for (var r = 0; r < rows.length; r++) {
+    var sum = 0
+    for (var s = 0; s < rows[r].length; s++) sum += rows[r][s]
+    stretch = Math.min(stretch, (room - gap * (rows[r].length - 1)) / Math.max(1, sum))
+    var x = 0
+    for (var c = 0; c < rows[r].length; c++) {
+      var end = x + rows[r][c] * stretch
+      out.push({ x: Math.round(x), width: Math.round(end) - Math.round(x), row: r })
+      x = end + gap
+    }
+  }
+  return out
+}
+
+// The next stop of the keyboard cursor. A zone is a grid of `count` stops with
+// `columns` in a row. Above its first row and below its last one, the cursor
+// goes to the nearest zone that has stops, at about the same place from left to
+// right. Null when the cursor is in no zone.
+function movedCursor(zones, zone, index, dx, dy) {
+  var list = zones.filter(function(each) { return each.count > 0 })
+  var at = -1
+  for (var i = 0; i < list.length; i++) if (list[i].key === zone) at = i
+  if (at === -1) return null
+  var here = list[at]
+  var columns = clamp(here.columns, 1, here.count)
+  var spot = clamp(index, 0, here.count - 1)
+  // Left and right have nowhere to go in a list.
+  if (dy === 0) return { zone: here.key, index: columns === 1 ? spot : clamp(spot + dx, 0, here.count - 1) }
+
+  var row = Math.floor(spot / columns) + dy
+  var column = spot % columns
+  if (row >= 0 && row <= Math.floor((here.count - 1) / columns)) {
+    return { zone: here.key, index: Math.min(here.count - 1, row * columns + column) }
+  }
+  var next = list[at + dy]
+  if (!next) return { zone: here.key, index: spot }
+  if (next.entry !== undefined) return { zone: next.key, index: next.entry }
+  var across = clamp(next.columns, 1, next.count)
+  var share = columns > 1 ? column / (columns - 1) : 0
+  var nextRow = dy > 0 ? 0 : Math.floor((next.count - 1) / across)
+  return { zone: next.key, index: Math.min(next.count - 1, nextRow * across + Math.round(share * (across - 1))) }
+}
+
 // How a part is cut along the grain, or [] for a part that is not.
 function partSplit(part) {
   return (part && typeof part === "object" && part.parts instanceof Array) ? part.parts : []
@@ -283,6 +387,22 @@ function evenWeights(count) {
   return repairSum(out)
 }
 
+// Every size of a shape evened out, with all of its places kept.
+function shapeEven(weights, cells) {
+  var w = normalizeWeights(weights)
+  var c = normalizeCells(cells, w.length)
+  var even = []
+  for (var i = 0; i < c.length; i++) {
+    var parts = evenCell(c[i].length)
+    for (var j = 0; j < parts.length; j++) {
+      var pieces = partSplit(c[i][j]).length
+      if (pieces > 1) parts[j] = { weight: parts[j], parts: evenCell(pieces) }
+    }
+    even.push(parts)
+  }
+  return { weights: evenWeights(w.length), cells: normalizeCells(even, w.length) }
+}
+
 // What is drawn and what is stored are the same thing until "extra → new
 // slots" appends places: those take room from everything else, so every stored
 // edge lands somewhere else on screen. The appended slots scale the rest
@@ -318,11 +438,11 @@ function dividerPositions(weights) {
 // Snap to the *nearest* candidate, not the first one in range: 61.2 sits
 // inside the tolerance of both 60 and 61.8, and the golden ratio is the one
 // the user was reaching for.
-function snapPosition(position, enabled) {
+function snapPosition(position, enabled, tolerance) {
   if (enabled === false) return position
 
   var best = position
-  var bestDistance = SNAP_TOLERANCE
+  var bestDistance = tolerance > 0 ? tolerance : SNAP_TOLERANCE
   for (var i = 0; i < SNAP_POINTS.length; i++) {
     var distance = Math.abs(position - SNAP_POINTS[i])
     if (distance <= bestDistance) {
@@ -355,125 +475,6 @@ function setDivider(weights, index, position, options) {
   out[index] = round2(target - previous)
   out[index + 1] = round2(next - target)
   return repairSum(out)
-}
-
-// Adding a slot takes room from the widest one rather than rescaling
-// everything, so the shape the user built stays recognizable.
-function addSlot(weights) {
-  var w = normalizeWeights(weights)
-  if (w.length >= MAX_SLOTS) return w
-
-  var widest = 0
-  for (var i = 1; i < w.length; i++) if (w[i] > w[widest]) widest = i
-
-  var share = w[widest] / 2
-  if (share < MIN_WEIGHT) return evenWeights(w.length + 1)
-
-  var out = w.slice()
-  out[widest] = round2(share)
-  out.splice(widest + 1, 0, round2(share))
-  return repairSum(out)
-}
-
-// Split one slot into equal parts in place, taking the room from that slot
-// alone so the rest of the shape does not shift. Two by default: the answer to
-// "this half should really be two columns".
-function splitSlot(weights, index, parts) {
-  var current = normalizeWeights(weights, weights ? weights.length : 0)
-  var at = Math.round(Number(index))
-  var count = Math.round(Number(parts))
-  if (!isFiniteNumber(count) || count < 2) count = 2
-  if (!isFiniteNumber(at) || at < 0 || at >= current.length) return current
-  // Splitting past the cap would silently drop the tail; refuse instead.
-  if (current.length + count - 1 > MAX_SLOTS) return current
-
-  var share = current[at] / count
-  var out = []
-  for (var i = 0; i < current.length; i++) {
-    if (i !== at) {
-      out.push(current[i])
-      continue
-    }
-    for (var p = 0; p < count; p++) out.push(share)
-  }
-  return normalizeWeights(out, out.length)
-}
-
-// The shape edits, as whole-layout operations: `weights` and `cells` are
-// parallel arrays, and an edit that inserts or drops a slot has to move both
-// or the cross-grain splits slide onto the wrong slots.
-//
-// Each returns `{ weights, cells }`, ready to assign onto a layout.
-
-function shapeAddSlot(weights, cells) {
-  var w = normalizeWeights(weights)
-  var c = normalizeCells(cells, w.length)
-  if (w.length >= MAX_SLOTS || totalCells(c) >= MAX_SLOTS) return { weights: w, cells: c }
-
-  var widest = 0
-  for (var i = 1; i < w.length; i++) if (w[i] > w[widest]) widest = i
-  var next = addSlot(w)
-  // addSlot splits the widest slot in place and inserts the new half after it;
-  // the new half starts unsplit.
-  if (next.length === w.length + 1) c.splice(widest + 1, 0, [100])
-  return { weights: next, cells: normalizeCells(c, next.length) }
-}
-
-function shapeRemoveSlot(weights, cells, index) {
-  var w = normalizeWeights(weights)
-  var c = normalizeCells(cells, w.length)
-  var at = Math.round(Number(index))
-  if (!isFiniteNumber(at) || at < 0 || at >= w.length || w.length <= 1) {
-    return { weights: w, cells: c }
-  }
-  var next = removeSlot(w, at)
-  c.splice(at, 1)
-  return { weights: next, cells: normalizeCells(c, next.length) }
-}
-
-// Along the grain: the slot becomes two (or three) slots side by side, taking
-// the room from itself so the rest of the shape does not move. The new pieces
-// start unsplit — inheriting a cross-grain split would multiply the places on
-// screen rather than divide them.
-function shapeSplitAlong(weights, cells, index, parts) {
-  var w = normalizeWeights(weights)
-  var c = normalizeCells(cells, w.length)
-  var at = Math.round(Number(index))
-  var count = Math.round(Number(parts))
-  if (!isFiniteNumber(count) || count < 2) count = 2
-  if (!isFiniteNumber(at) || at < 0 || at >= w.length) return { weights: w, cells: c }
-  if (totalCells(c) - c[at].length + count > MAX_SLOTS) return { weights: w, cells: c }
-
-  var next = splitSlot(w, at, count)
-  if (next.length === w.length) return { weights: w, cells: c }
-  var out = []
-  for (var i = 0; i < c.length; i++) {
-    if (i !== at) {
-      out.push(c[i])
-      continue
-    }
-    for (var p = 0; p < count; p++) out.push([100])
-  }
-  return { weights: next, cells: normalizeCells(out, next.length) }
-}
-
-// Across the grain: the slot keeps its width and is cut into more parts, which
-// is the split a flat list of weights cannot express. Splitting in two adds
-// one part, so asking twice gives three.
-function shapeSplitAcross(weights, cells, index, parts) {
-  var w = normalizeWeights(weights)
-  var c = normalizeCells(cells, w.length)
-  var at = Math.round(Number(index))
-  var count = Math.round(Number(parts))
-  if (!isFiniteNumber(count) || count < 2) count = 2
-  if (!isFiniteNumber(at) || at < 0 || at >= c.length) return { weights: w, cells: c }
-  if (totalCells(c) + count - 1 > MAX_SLOTS) return { weights: w, cells: c }
-
-  // Evened out: a ratio drawn for two parts says nothing about how three
-  // should sit, and an equal split is the honest starting point to drag from.
-  var out = c.slice()
-  out[at] = evenCell(out[at].length + count - 1)
-  return { weights: w, cells: out }
 }
 
 // Give the layout enough places for the windows that are actually open, the
@@ -534,16 +535,6 @@ function shapeSetPiece(weights, cells, index, part, pieces) {
 }
 
 // Back to one place: the slot keeps its width and stops being cut up.
-function shapeMerge(weights, cells, index) {
-  var w = normalizeWeights(weights)
-  var c = normalizeCells(cells, w.length)
-  var at = Math.round(Number(index))
-  if (!isFiniteNumber(at) || at < 0 || at >= c.length) return { weights: w, cells: c }
-  var out = c.slice()
-  out[at] = [100]
-  return { weights: w, cells: out }
-}
-
 // Drag of a cross-grain divider: one slot's parts, replaced wholesale. The
 // panel hands over what `setDivider` produced, so the maths that moves a
 // divider is the same on both axes.
@@ -576,21 +567,6 @@ function shapeSetCell(weights, cells, index, parts) {
   return { weights: w, cells: out }
 }
 
-// Removing a slot hands its space to the neighbour on the left (or the right
-// for the first slot) — the same rule a tiling WM uses when a window closes.
-function removeSlot(weights, index) {
-  var w = normalizeWeights(weights)
-  if (w.length <= 1) return w
-
-  var at = isFiniteNumber(index) ? clamp(Math.round(index), 0, w.length - 1) : w.length - 1
-  var absorber = at === 0 ? 1 : at - 1
-
-  var out = w.slice()
-  out[absorber] = round2(out[absorber] + out[at])
-  out.splice(at, 1)
-  return repairSum(out)
-}
-
 // ---------------------------------------------------------------- geometry
 
 // Where each window goes, in 0..1 fractions of the workspace's usable area.
@@ -610,9 +586,9 @@ function ratioRects(spec, n) {
 }
 
 // Which slot of the *layout* each rect belongs to, 0-based and counted by
-// position on screen rather than by fill order. The canvas needs it to act on
+// position on screen rather than by number. The canvas needs it to act on
 // the tile the user clicked: splitting the middle third means splitting
-// `weights[1]`, whichever place that slot takes in the fill order.
+// `weights[1]`, whatever the number of that place is.
 function rectSlotPositions(layout, windowCount) {
   var n = Math.max(0, Math.round(Number(windowCount) || 0))
   if (n === 0) return []
@@ -642,71 +618,57 @@ function ratioCells(spec, n) {
   var k = weights.length
   var i, s
 
-  // The three parallel arrays this all runs on: the main-axis weight of each
-  // slot, how many parts it is cut into across the grain, and where it sits in
-  // the layout as written (the rescale branch drops slots, so the index into
-  // these is not the index into `weights`).
+  // One entry per slot that is drawn, from left to right: its main-axis weight,
+  // how it is cut into parts across the grain, where it sits in the layout as
+  // written (a rescale drops slots, so the index here is not the index into
+  // `weights`), and the numbers of its places.
   var primary = []
   var subs = []
   var primaryPos = []
-  var base = totalCells(counts)
-  // A layout with a split slot was drawn in two dimensions, and there is no
-  // sensible way to grow one: rescaling would have to decide whether a missing
-  // window widens its column or gives its half to its neighbour. It holds.
-  var split = base > k
+  var labels = []
+  function draw(weight, parts, position, own) {
+    primary.push(weight)
+    subs.push(parts)
+    primaryPos.push(position)
+    labels.push(own)
+  }
 
-  if (n <= base && (spec.underfill === "hold" || split)) {
-    // Hold: every slot keeps the position it would have when full, and the
-    // places without a window in them stay empty. This is what keeps a centred
-    // layout centred — rescaling a 25/50/25 down to one window would blow it
-    // up to fullscreen, and down to two would slide the main slot off to one
-    // side, which is the opposite of what the layout was drawn for.
-    for (i = 0; i < k; i++) {
-      primary.push(weights[i])
-      subs.push(counts[i])
-      primaryPos.push(i)
-    }
-  } else if (n <= base) {
-    // Rescale: keep the slots that matter most and grow them to fill the
-    // screen. Picking by priority rather than by position is what puts a lone
-    // window in the main area instead of the leftmost sliver.
-    var chosen = fillOrder(weights).slice(0, n)
-    chosen.sort(function(a, b) { return a - b })
-    for (i = 0; i < chosen.length; i++) {
-      primary.push(weights[chosen[i]])
-      subs.push([100])
-      primaryPos.push(chosen[i])
-    }
-  } else if (spec.overflow === "extend") {
-    for (i = 0; i < k; i++) {
-      primary.push(weights[i])
-      subs.push(counts[i])
-      primaryPos.push(i)
-    }
+  var numbers = placeNumbers(spec)
+  var base = numbers.length
+  // Hold: every slot keeps the position it would have when full, and the places
+  // without a window in them stay empty. This is what keeps a centred layout
+  // centred — rescaling a 25/50/25 down to one window would blow it up to
+  // fullscreen, and down to two would slide the main slot off to one side,
+  // which is the opposite of what the layout was drawn for.
+  //
+  // Rescale: keep the places with the lowest numbers and grow them to fill the
+  // screen, so a lone window gets the main area instead of the leftmost sliver.
+  // A layout with a split slot was drawn in two dimensions, and there is no
+  // sensible way to grow one: it would have to decide whether a missing window
+  // widens its column or gives its half to its neighbour. It holds.
+  var rescale = n < base && spec.underfill === "rescale" && base === k
+  var next = 0
+  for (i = 0; i < k; i++) {
+    var own = numbers.slice(next, next + totalCells([counts[i]]))
+    next += own.length
+    if (!rescale || own[0] <= n) draw(weights[i], counts[i], i, own)
+  }
+
+  // The windows past the last place come after it, so the ones that are open
+  // stay where they are when one more arrives.
+  var extra = []
+  for (i = base + 1; i <= n; i++) extra.push(i)
+  if (spec.overflow === "extend") {
     // New slots inherit the last slot's width, so a main/stack layout grows
     // its stack instead of squeezing the main window.
-    var grown = base
-    while (grown < n) {
-      primary.push(weights[k - 1])
-      subs.push([100])
-      primaryPos.push(primary.length - 1)
-      grown++
-    }
-  } else {
-    for (i = 0; i < k; i++) {
-      primary.push(weights[i])
-      subs.push(counts[i])
-      primaryPos.push(i)
-    }
-    // Everything past the last place stacks into one slot, which simply means
-    // that slot is cut into more parts. A ratio drawn for two parts says
-    // nothing about how four should sit, so the stack shares the slot evenly —
-    // counting the *places* it already holds, which is not the number of parts
-    // once one of them is divided again.
+    for (i = 0; i < extra.length; i++) draw(weights[k - 1], [100], k + i, [extra[i]])
+  } else if (extra.length > 0) {
+    // They stack into one slot, which simply means that slot is cut into more
+    // parts. A ratio drawn for two parts says nothing about how four should
+    // sit, so the stack shares the slot evenly.
     var stackAt = spec.overflow === "first" ? 0 : k - 1
-    var held = 0
-    for (i = 0; i < subs[stackAt].length; i++) held += partPieces(subs[stackAt][i])
-    subs[stackAt] = evenCell(held + n - base)
+    labels[stackAt] = labels[stackAt].concat(extra)
+    subs[stackAt] = evenCell(labels[stackAt].length)
   }
 
   primary = exactNormalize(primary)
@@ -715,8 +677,6 @@ function ratioCells(spec, n) {
   // gives two cells side by side across the grain; the overflow slot is the
   // same thing with a count that grows as windows arrive.
   var cells = []
-  var cellSlot = []
-  var cellAddr = []
   var offset = 0
   for (var slot = 0; slot < primary.length; slot++) {
     var size = primary[slot] / 100
@@ -726,6 +686,7 @@ function ratioCells(spec, n) {
     for (s = 0; s < list.length; s++) weights.push(partWeight(list[s]))
     var parts = exactNormalize(weights)
     var crossed = 0
+    var seen = 0
     for (s = 0; s < parts.length; s++) {
       var subSize = parts[s] / 100
       if (s === parts.length - 1) subSize = 1 - crossed  // absorb rounding drift
@@ -738,48 +699,33 @@ function ratioCells(spec, n) {
         for (var q = 0; q < inner.length; q++) {
           var innerSize = size * inner[q] / 100
           if (q === inner.length - 1) innerSize = size - run
-          cells.push(orient(spec.orientation, offset + run, innerSize, crossed, subSize))
-          cellSlot.push(slot)
-          cellAddr.push({ slot: primaryPos[slot], part: s, piece: q })
+          cells.push({
+            number: labels[slot][seen++],
+            rect: orient(spec.orientation, offset + run, innerSize, crossed, subSize),
+            address: { slot: primaryPos[slot], part: s, piece: q }
+          })
           run += innerSize
         }
       } else {
-        cells.push(orient(spec.orientation, offset, size, crossed, subSize))
-        cellSlot.push(slot)
-        cellAddr.push({ slot: primaryPos[slot], part: s, piece: 0 })
+        cells.push({
+          number: labels[slot][seen++],
+          rect: orient(spec.orientation, offset, size, crossed, subSize),
+          address: { slot: primaryPos[slot], part: s, piece: 0 }
+        })
       }
       crossed += subSize
     }
     offset += size
   }
 
-  // Windows are handed out in fill order; a slot cut into parts gives up its
-  // cells across the grain before the next slot gets one.
-  var order = []
-  if (spec.fill === "order") {
-    for (i = 0; i < primary.length; i++) order.push(i)
-  } else {
-    order = fillOrder(primary)
-  }
-
-  var rects = []
-  var slots = []
-  var addresses = []
-  for (i = 0; i < order.length; i++) {
-    for (var c = 0; c < cells.length; c++) {
-      if (cellSlot[c] === order[i]) {
-        rects.push(cells[c])
-        slots.push(primaryPos[cellSlot[c]])
-        addresses.push(cellAddr[c])
-      }
-    }
-  }
-  // Under "hold" there are more cells than windows; the surplus are the empty
-  // places, and they are last because the list is in fill order.
+  // Element i is the place of window i + 1. Under "hold" there are more places
+  // than windows, and the empty ones are the last because of their numbers.
+  cells.sort(function(a, b) { return a.number - b.number })
+  cells = cells.slice(0, n)
   return {
-    rects: rects.slice(0, n),
-    slots: slots.slice(0, n),
-    addresses: addresses.slice(0, n)
+    rects: cells.map(function(cell) { return cell.rect }),
+    slots: cells.map(function(cell) { return cell.address.slot }),
+    addresses: cells.map(function(cell) { return cell.address })
   }
 }
 
@@ -892,7 +838,9 @@ function normalizeLayout(raw) {
     ? input.underfill
     : defaultUnderfill(weights)
 
-  return {
+  var numbers = kind === "ratio" ? normalizeNumbers(input.numbers, weights, cells, fill) : null
+
+  var out = {
     id: slugify(input.id || input.name || "layout"),
     name: sanitizeName(input.name || input.id, "Layout"),
     kind: kind,
@@ -904,6 +852,8 @@ function normalizeLayout(raw) {
     cells: cells,
     gridColumns: clamp(Math.round(Number(input.gridColumns) || 0), 0, MAX_SLOTS)
   }
+  if (numbers !== null) out.numbers = numbers
+  return out
 }
 
 // "25 / 50 / 25" — the layout's shape as a line of text, for tooltips and the
@@ -971,30 +921,105 @@ function presets() {
 // ------------------------------------------------------------------ config
 
 // Layout ids that mean "hand this workspace back to Hyprland".
-var BUILTIN_LAYOUTS = ["dwindle", "master", "scrolling"]
+var BUILTIN_LAYOUTS = ["dwindle", "master", "scrolling", "monocle"]
+
+// The choice to have no layout from this plugin. The workspace keeps what
+// Hyprland and Omarchy give it, and the generated file has no rule for it.
+var UNMANAGED = "hyprland"
 
 function isBuiltin(id) {
   return BUILTIN_LAYOUTS.indexOf(String(id)) !== -1
 }
 
+// Every value a workspace, a monitor or a profile can point at besides a layout
+// from the library.
+function isReservedLayout(id) {
+  return String(id) === UNMANAGED || isBuiltin(id)
+}
+
+// Everything that a workspace can use, in the order in which the panel and the
+// `layouts` command show it. The `thumb` of the first entries is a picture of
+// how Hyprland tiles, not a layout that a person can edit.
+var LIBRARY_HEAD = [
+  { id: UNMANAGED, name: "Omarchy", thumb: null, note: "Omarchy decides. Super + L changes the layout." },
+  { id: "dwindle", name: "Dwindle", note: "Hyprland: a new window splits the one before it.",
+    thumb: { weights: [50, 50], cells: [[100], [50, { weight: 50, parts: [50, 50] }]] } },
+  { id: "master", name: "Master", note: "Hyprland: one main window, and a stack beside it.",
+    thumb: { weights: [56, 44], cells: [[100], [50, 50]] } },
+  { id: "scrolling", name: "Scroll", note: "Hyprland: a row of columns that is wider than the screen.",
+    thumb: { weights: [42, 42, 16] } },
+  { id: "monocle", name: "Monocle", note: "Hyprland: one window at a time, on the full workspace.",
+    thumb: { weights: [100] } }
+]
+
+function layoutLibrary(config) {
+  var out = []
+  var i
+  for (i = 0; i < LIBRARY_HEAD.length; i++) {
+    var head = LIBRARY_HEAD[i]
+    out.push({ id: head.id, name: head.name, builtin: true, thumb: head.thumb, note: head.note })
+  }
+  var layouts = (config && config.layouts instanceof Array) ? config.layouts : []
+  for (i = 0; i < layouts.length; i++) {
+    out.push({ id: layouts[i].id, name: layouts[i].name, builtin: false, thumb: layouts[i],
+      note: layouts[i].name + ": " + describeLayout(layouts[i]) })
+  }
+  return out
+}
+
+// A fresh document claims nothing. An install changes how a workspace tiles
+// when the user picks a layout for it, and not before.
 function defaultConfig() {
   return normalizeConfig({
-    version: 1,
+    version: CONFIG_VERSION,
     activeProfile: "default",
-    profiles: [{ name: "default", fallback: "dwindle", assignments: {} }],
+    profiles: [{ name: "default", fallback: UNMANAGED, assignments: {} }],
     layouts: presets()
   })
 }
 
+var CONFIG_VERSION = 2
+
+// Version 1 had no word for a workspace that this plugin leaves alone. Each
+// document it saved had "dwindle" as the default, and that replaced the default
+// layout of Omarchy on every workspace. A pick for all workspaces also set
+// `manageNamed`, so a default without that mark was never a pick.
+//
+// It did not know Hyprland's monocle layout either, so a layout of the user can
+// have that id. That layout gets another one, and keeps its places.
+function upgradedConfig(input) {
+  var out = JSON.parse(JSON.stringify(input))
+  var layouts = out.layouts instanceof Array ? out.layouts : []
+  var own = layouts.filter(function(l) { return l && slugify(l.id || l.name || "") === "monocle" })
+  var id = own.length > 0 ? uniqueLayoutId(out, "monocle-custom") : "monocle"
+  var moved = function(value) { return own.length > 0 && value === "monocle" ? id : value }
+  own.forEach(function(layout) { layout.id = id })
+  var profiles = out.profiles instanceof Array ? out.profiles : []
+  profiles.forEach(function(profile) {
+    if (!profile || typeof profile !== "object") return
+    if (profile.fallback === "dwindle" && profile.manageNamed !== true) profile.fallback = UNMANAGED
+    profile.fallback = moved(profile.fallback)
+    ;[profile.assignments, profile.monitors].forEach(function(map) {
+      for (var key in (map || {})) map[key] = moved(map[key])
+    })
+    if (own.length > 0 && profile.catches && profile.catches.monocle) {
+      profile.catches[id] = profile.catches.monocle
+      delete profile.catches.monocle
+    }
+  })
+  return out
+}
+
 function normalizeConfig(raw) {
   var input = (raw && typeof raw === "object") ? raw : {}
+  if (Number(input.version) === 1) input = upgradedConfig(input)
 
   var layouts = []
   var seen = {}
   var rawLayouts = (input.layouts instanceof Array) ? input.layouts : []
   for (var i = 0; i < rawLayouts.length; i++) {
     var layout = normalizeLayout(rawLayouts[i])
-    if (seen[layout.id] || isBuiltin(layout.id)) continue
+    if (seen[layout.id] || isReservedLayout(layout.id)) continue
     seen[layout.id] = true
     layouts.push(layout)
   }
@@ -1010,14 +1035,14 @@ function normalizeConfig(raw) {
     profiles.push(profile)
   }
   if (profiles.length === 0) {
-    profiles = [normalizeProfile({ name: "default", fallback: "dwindle" }, layouts)]
+    profiles = [normalizeProfile({ name: "default" }, layouts)]
   }
 
   var active = String(input.activeProfile || "")
   if (!profileNames[active]) active = profiles[0].name
 
   return {
-    version: 1,
+    version: CONFIG_VERSION,
     activeProfile: active,
     bindings: input.bindings === true,
     profiles: profiles,
@@ -1039,7 +1064,7 @@ function normalizeProfile(raw, layouts) {
     var value = String(rawAssignments[key])
     // A layout that was deleted out from under a profile silently reverts to
     // the fallback rather than pinning the workspace to a layout that is gone.
-    if (!known[value] && !isBuiltin(value) && !(workspace.indexOf("name:") === 0 && value === "hyprland")) continue
+    if (!known[value] && !isReservedLayout(value)) continue
     assignments[workspace] = value
   }
 
@@ -1074,12 +1099,12 @@ function normalizeProfile(raw, layouts) {
     var monitor = normalizeMonitorName(screen)
     if (monitor === null) continue
     var chosen = String(rawMonitors[screen])
-    if (!known[chosen] && !isBuiltin(chosen)) continue
+    if (!known[chosen] && !isReservedLayout(chosen)) continue
     monitors[monitor] = chosen
   }
 
-  var fallback = String(input.fallback || "dwindle")
-  if (!known[fallback] && !isBuiltin(fallback)) fallback = "dwindle"
+  var fallback = String(input.fallback || UNMANAGED)
+  if (!known[fallback] && !isReservedLayout(fallback)) fallback = UNMANAGED
 
   return {
     name: sanitizeName(input.name, "default"),
@@ -1090,7 +1115,8 @@ function normalizeProfile(raw, layouts) {
     catches: normalizeCatches(input.catches, known),
     autostart: normalizeAutostart(input.autostart),
     followLaunch: input.followLaunch === true,
-    manageNamed: input.manageNamed === true || (input.manageNamed === undefined && fallback !== "dwindle")
+    manageNamed: input.manageNamed === true
+      || (input.manageNamed === undefined && fallback !== "dwindle" && fallback !== UNMANAGED)
   }
 }
 
@@ -1104,24 +1130,32 @@ function normalizeMonitorName(value) {
   return text.slice(0, 64)
 }
 
+// The selector of a workspace: its number, or `name:` and the name that rules
+// and dispatchers accept. Takes a stored key, or a live workspace as hyprctl or
+// Quickshell describes it.
+//
+// Hyprland 0.57 gives a named workspace no id. Its `address` is the selector,
+// and it stays the same when a rename changes `name`. Two workspaces can then
+// show the same name. Older releases have no address. There the id is negative
+// and `name` is the selector.
 function normalizeWorkspaceKey(value) {
   var object = value && typeof value === "object" ? value : null
   if (object) {
-    if (object.special === true) return null
-    var objectName = String(object.name === undefined || object.name === null ? "" : object.name)
-    if (/[\u0000-\u001f\u007f]/.test(objectName)) return null
-    objectName = objectName.trim()
-    var objectId = Number(object.id)
-    // Hyprland gives named workspaces negative ids. A positive id is the
-    // canonical selector even when the object also exposes a numeric name.
-    if (objectName.length > 0 && isFiniteNumber(objectId) && objectId < 0) {
-      value = "name:" + objectName
-    } else if (isFiniteNumber(objectId)) {
-      value = object.id
-    } else if (objectName.length > 0) {
-      value = "name:" + objectName
+    if (object.special === true || object.type === "special") return null
+    var id = object.id === null || object.id === undefined ? NaN : Number(object.id)
+    if (isFiniteNumber(id) && id >= 0) {
+      value = id
     } else {
-      return null
+      var address = String(object.address === undefined || object.address === null ? "" : object.address)
+      // Quickshell adds a workspace before it knows more than its name. That
+      // name is not a selector yet: workspace 1 would read as `name:1`.
+      if (id === -1 && address === "") return null
+      var selector = address !== "" ? address
+        : String(object.name === undefined || object.name === null ? "" : object.name)
+      if (/[\u0000-\u001f\u007f]/.test(selector)) return null
+      selector = selector.trim()
+      if (selector.length === 0 || selector === "special" || /^special:/.test(selector)) return null
+      value = "name:" + selector
     }
   }
 
@@ -1145,6 +1179,35 @@ function workspaceKey(value) {
   return normalizeWorkspaceKey(value)
 }
 
+// The name Hyprland shows for each live named workspace, by key. After a rename
+// it differs from the selector, and the shown name is the one people know.
+function workspaceShownNames(workspaces) {
+  var list = workspaces && typeof workspaces.length === "number" ? workspaces : []
+  var out = {}
+  for (var i = 0; i < list.length; i++) {
+    var key = workspaceKey(list[i])
+    if (key === null || key.indexOf("name:") !== 0) continue
+    var name = String(list[i].name || "").replace(/[\u0000-\u001f\u007f]/g, "").trim()
+    if (name !== "") out[key] = name
+  }
+  return out
+}
+
+// The workspace that a person names on the command line. The name that Hyprland
+// shows leads to the key of that workspace. A workspace that has the name as its
+// key comes first, and a name that two workspaces show leads nowhere.
+function namedWorkspaceKey(value, shownNames) {
+  var key = normalizeWorkspaceKey(value)
+  if (key === null || key.indexOf("name:") !== 0 || !shownNames || shownNames[key]) return key
+  var found = null
+  for (var each in shownNames) {
+    if ("name:" + shownNames[each] !== key) continue
+    if (found !== null) return key
+    found = each
+  }
+  return found === null ? key : found
+}
+
 // Use the compositor's reply for sync. QML workspace objects can carry old ids after a swap.
 function workspaceSnapshot(workspaces) {
   var list = workspaces instanceof Array ? workspaces : []
@@ -1157,7 +1220,9 @@ function workspaceSnapshot(workspaces) {
     var key = workspaceKey(workspace)
     if (key === null) continue
     if (ids.indexOf(key) === -1) ids.push(key)
-    names[String(workspace.id)] = key
+    // Without an id, the key is already the part that a rename does not change.
+    var hasId = workspace.id !== null && workspace.id !== undefined
+    names[hasId ? String(workspace.id) : key] = key
     var monitor = workspace.monitor
     var name = normalizeMonitorName(monitor && typeof monitor === "object" ? monitor.name : monitor)
     if (name !== null) monitors[key] = name
@@ -1321,8 +1386,8 @@ function mergeMonitorBlockOwners(liveMonitors, monitorBlocks) {
 function workspaceDisplayLabel(value, options) {
   var key = normalizeWorkspaceKey(value)
   if (key === null) return ""
-  if (key.indexOf("name:") === 0) return key.slice(5)
   var opts = options || {}
+  if (key.indexOf("name:") === 0) return (opts.names && opts.names[key]) || key.slice(5)
   if (!opts.perMonitor) {
     return opts.compact && key === "10" ? "0" : key
   }
@@ -1359,7 +1424,37 @@ function normalizeAppMatch(value) {
 // `"slot": 2` is still read — it is what the short hand-written form says, and
 // what this plugin's own config said before slots could be plural.
 var MAX_COMMAND_LENGTH = 4096
+// What releases before 1.4.0 cut a saved command to.
+var LEGACY_COMMAND_LENGTH = 400
+var MAX_ENTRY_ID_LENGTH = 255
 var MAX_GROUP_WINDOWS = 32
+
+function cleanCommand(value) {
+  return String(value === undefined || value === null ? "" : value)
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .trim()
+    .slice(0, MAX_COMMAND_LENGTH)
+}
+
+// The id of a desktop entry is its file name without `.desktop`. It only ever
+// selects an entry from the catalogue. It never becomes part of a command.
+function normalizeEntryId(value) {
+  var text = String(value === undefined || value === null ? "" : value).trim()
+  if (text.length > MAX_ENTRY_ID_LENGTH || /[\u0000-\u001f\u007f]/.test(text)) return ""
+  return text
+}
+
+// The parts of a pin that say how its app starts, copied from one pin to the
+// next. Each edit that builds a pin again goes through this, because a pin
+// that loses its launcher quietly has nothing to open.
+function carryLauncher(from, to) {
+  if (from.entry) to.entry = from.entry
+  if (from.command) {
+    to.command = from.command
+    if (from.reviewed === true) to.reviewed = true
+  }
+  return to
+}
 
 function normalizeGroup(value) {
   if (typeof value === "boolean") return 0
@@ -1373,14 +1468,18 @@ function normalizePin(value) {
   if (workspace === null) return null
 
   var name = normalizeAppMatch(raw.name)
-  // How this app is started. Learned from the launch that first opened it, and
-  // kept because the class it opens under may be nothing the machine's own
-  // launchers mention — a terminal app's window is called what we asked the
-  // terminal to call it, and no desktop entry says that.
-  var command = String(raw.command === undefined || raw.command === null ? "" : raw.command)
-    .replace(/[\u0000-\u001f\u007f]/g, "")
-    .trim()
-    .slice(0, MAX_COMMAND_LENGTH)
+  // How this app is started, in one of two forms. `entry` is the id of the
+  // desktop entry that opened it. It is kept because the class of the window
+  // may be nothing that entry mentions: a terminal app's window is called what
+  // we asked the terminal to call it. It is a reference, so each launch builds
+  // the command again from the entry that is installed now.
+  var entry = normalizeEntryId(raw.entry)
+  // `command` is shell text, and it runs only with `reviewed` beside it. The
+  // pin editor and `pincommand` set that mark for text the user wrote. Releases
+  // before 1.5.0 saved the text of their own launches here without a mark, and
+  // the older ones did not quote it. See pinLauncher.
+  var typed = String(raw.command === undefined || raw.command === null ? "" : raw.command).trim()
+  var command = cleanCommand(typed)
   var input = (raw.slots instanceof Array) ? raw.slots : (raw.slot === undefined ? [] : [raw.slot])
   var slots = []
   var seen = {}
@@ -1398,7 +1497,13 @@ function normalizePin(value) {
   // is called `chrome-discord.com__channels_@me-Default`, and nothing on the
   // machine maps that back to "Discord".
   if (name !== null) pin.name = name.slice(0, 60)
-  if (command !== "") pin.command = command
+  if (entry !== "") pin.entry = entry
+  if (command !== "") {
+    pin.command = command
+    // The mark covers the exact text the user reviewed, so a text that had to
+    // be repaired loses it.
+    if (raw.reviewed === true && command === typed) pin.reviewed = true
+  }
   var group = normalizeGroup(raw.group)
   if (group > 0) {
     pin.group = group
@@ -1422,7 +1527,7 @@ function pinEditorError(config, original, match, command, slots, group) {
     var parts = list.split(/[\s,]+/)
     for (var i = 0; i < parts.length; i++) {
       if (!/^\d+$/.test(parts[i]) || Number(parts[i]) < 1 || Number(parts[i]) > MAX_SLOTS) {
-        return "Use slot numbers from 1 to " + MAX_SLOTS + ", separated by commas."
+        return "Use place numbers from 1 to " + MAX_SLOTS + ", separated by commas."
       }
     }
   }
@@ -1434,7 +1539,10 @@ function pinEditorError(config, original, match, command, slots, group) {
   return ""
 }
 
-function editedPin(config, original, match, workspace, slots, command, name, group) {
+// `confirmed` says that the user saw this command and saved it. The pin editor
+// and `pincommand` pass it. An edit of something else, such as `group`, does
+// not, so it cannot approve a command that an older release left behind.
+function editedPin(config, original, match, workspace, slots, command, name, group, confirmed) {
   var key = workspaceKey(workspace)
   if (key === null || pinEditorError(config, original, match, command, slots, group) !== "") return null
   var draft = normalizeConfig(config)
@@ -1443,7 +1551,9 @@ function editedPin(config, original, match, workspace, slots, command, name, gro
   var pin = JSON.parse(JSON.stringify(profile.pins[original] || {}))
   pin.workspace = key
   pin.slots = parseSlots(slots)
-  pin.command = String(command || "").trim()
+  var text = String(command || "").trim()
+  pin.reviewed = confirmed === true || (pin.reviewed === true && text === pin.command)
+  pin.command = text
   pin.name = String(name || "").trim()
   pin.group = normalizeGroup(group)
   if (original && original !== clean) delete profile.pins[original]
@@ -1589,21 +1699,97 @@ function layoutIdForWorkspace(config, workspaceId, monitorName) {
   return profile.fallback
 }
 
+// Whether the plugin has a rule for this workspace. The answer comes from the
+// most specific choice there is: the workspace, then its monitor, then the
+// profile's default. A named workspace follows the default only when the user
+// made it a choice for all workspaces, because an app can own the name.
 function isWorkspaceManaged(config, workspaceId, monitorName) {
   var key = workspaceKey(workspaceId)
   if (key === null) return false
-  if (key.indexOf("name:") !== 0) return true
   var profile = activeProfile(config)
   var monitor = normalizeMonitorName(monitorName)
-  if (profile.assignments && profile.assignments[key] === "hyprland") return false
-  return !!((profile.assignments && profile.assignments[key]) || profile.manageNamed
-    || (monitor && profile.monitors && profile.monitors[monitor]))
+  var named = key.indexOf("name:") === 0
+  var own = (profile.assignments && profile.assignments[key])
+    || (monitor !== null && profile.monitors && profile.monitors[monitor])
+  if (own) return own !== UNMANAGED
+  return profile.fallback !== UNMANAGED && (!named || !!profile.manageNamed)
 }
 
-// Omarchy's SUPER+L writes one Lua workspace rule per workspace under
-// ~/.local/state/omarchy/workspace-layouts. The plugin's own document is a
-// separate source of truth, so those files have to be read back in or Super+L
-// and this panel disagree the moment the key is pressed.
+// Let go of one workspace inside a draft profile. The choice made for it goes.
+// When a monitor or a profile default would claim it again, the marker stays in
+// its place.
+function releaseWorkspace(config, profile, workspaceId, monitorName) {
+  var key = workspaceKey(workspaceId)
+  if (key === null) return
+  delete profile.assignments[key]
+  if (isWorkspaceManaged(config, key, monitorName)) profile.assignments[key] = UNMANAGED
+}
+
+// Where the layout of a workspace comes from: "workspace", "monitor", "all" for
+// the default of the profile, or "" when Omarchy decides.
+function layoutSource(config, workspaceId, monitorName) {
+  if (!isWorkspaceManaged(config, workspaceId, monitorName)) return ""
+  var profile = activeProfile(config)
+  if (profile.assignments && profile.assignments[workspaceKey(workspaceId)]) return "workspace"
+  var monitor = normalizeMonitorName(monitorName)
+  return monitor !== null && profile.monitors && profile.monitors[monitor] ? "monitor" : "all"
+}
+
+// Whether a workspace still gets a layout when its own choice goes away.
+function inheritsLayout(config, workspaceId, monitorName) {
+  var bare = Object.assign({}, activeProfile(config), { assignments: {} })
+  return isWorkspaceManaged({ activeProfile: bare.name, profiles: [bare] }, workspaceId, monitorName)
+}
+
+// How many narrower choices a pick for a monitor or for all workspaces takes
+// away. The panel says so before the pick.
+function overruledChoices(config, where) {
+  var profile = activeProfile(config)
+  var monitors = where.workspaceMonitors || {}
+  var out = { workspaces: 0, monitors: 0 }
+  if (where.target !== "all" && where.target !== "monitor") return out
+  for (var key in profile.assignments) {
+    if (where.target === "all" || monitors[key] === where.monitor) out.workspaces++
+  }
+  if (where.target === "all") out.monitors = Object.keys(profile.monitors).length
+  return out
+}
+
+// Give a layout to one workspace, to one monitor, or to all of them, inside a
+// draft profile. These are three answers to the same question. So a wider pick
+// clears the narrower ones under it, or they would overrule it and the pick
+// would look dead. `where` is `{ target, workspace, monitor, workspaceMonitors }`.
+function claimLayout(config, profile, where, layoutId) {
+  var id = String(layoutId)
+  var monitors = where.workspaceMonitors || {}
+  if (where.target === "all") {
+    profile.fallback = id
+    profile.manageNamed = id !== UNMANAGED
+    profile.assignments = {}
+    profile.monitors = {}
+    return
+  }
+  if (where.target === "monitor") {
+    var monitor = normalizeMonitorName(where.monitor)
+    if (monitor === null) return
+    if (!profile.monitors) profile.monitors = {}
+    if (id === UNMANAGED && profile.fallback === UNMANAGED) delete profile.monitors[monitor]
+    else profile.monitors[monitor] = id
+    for (var key in monitors) if (monitors[key] === monitor) delete profile.assignments[key]
+    return
+  }
+  var workspace = workspaceKey(where.workspace)
+  if (workspace === null) return
+  if (id === UNMANAGED) releaseWorkspace(config, profile, workspace, monitors[workspace])
+  else profile.assignments[workspace] = id
+}
+
+// Omarchy's Super+L writes one Lua file per workspace under
+// ~/.local/state/omarchy/workspace-layouts. The rules of this plugin load after
+// those files. So the plugin has to know when to let go of a workspace, or it
+// puts its own layout back over the one that the user just picked.
+var OMARCHY_MODES = BUILTIN_LAYOUTS.concat(["floating"])
+
 function parseOmarchyToggleLua(text) {
   var matches = parseOmarchyToggleFiles(text)
   return matches.length > 0 ? matches[0] : null
@@ -1612,17 +1798,22 @@ function parseOmarchyToggleLua(text) {
 function parseOmarchyToggleFiles(text) {
   var source = String(text || "")
   // Newer Omarchy toggle files use `mode = "..."` instead of `layout = "..."`.
-  // Non-tiling modes such as `floating` are intentionally skipped by `isBuiltin`.
   var re = /workspace\s*=\s*"(\d+)"\s*,\s*(?:layout|mode)\s*=\s*"([^"]+)"/g
   var out = []
   var match
   while ((match = re.exec(source)) !== null) {
     var workspace = normalizeWorkspaceId(match[1])
     var layout = String(match[2] || "")
-    if (workspace === null || !isBuiltin(layout)) continue
+    // Omarchy writes the layout of each busy workspace down before it changes
+    // its default, and that can be one of ours.
+    if (workspace === null || (OMARCHY_MODES.indexOf(layout) === -1 && !isOwnLayoutRef(layout))) continue
     out.push({ workspace: workspace, layout: layout })
   }
   return out
+}
+
+function isOwnLayoutRef(layout) {
+  return String(layout).indexOf("lua:" + LAYOUT_PREFIX) === 0
 }
 
 // Records contain a workspace id, a stat fingerprint, and the file's Lua text.
@@ -1644,49 +1835,122 @@ function parseOmarchyToggleSnapshot(text) {
   return out
 }
 
-function omarchyToggleChanges(previous, snapshot, liveIds) {
-  var first = previous === null
-  var before = previous || {}
-  var live = liveIds || {}
-  var out = []
-  for (var key in snapshot) {
-    var record = snapshot[key]
-    if (!first && !live[key] && before[key]
-      && before[key].stamp === record.stamp && before[key].layout === record.layout) continue
-    out.push({ workspace: key, layout: record.layout, onlyBuiltins: first && !live[key] })
+// The command that prints the files that Super+L wrote, one record each. It
+// first deletes those in `forget`, which maps a workspace to the stamp of the
+// file that was read. The stamp has nanoseconds, so a file that is written
+// again with the same content is still a new choice.
+function omarchyToggleScanArgs(dir, forget) {
+  var args = ["sh", "-c", [
+    'dir=$1; shift; [ -d "$dir" ] && [ -r "$dir" ] || exit 1',
+    "stamp() { stat -Lc '%i:%y:%z:%s' -- \"$1\" 2>/dev/null; }",
+    'while [ $# -ge 2 ]; do',
+    '  [ "$(stamp "$dir/$1.lua")" = "$2" ] && rm -f -- "$dir/$1.lua"; shift 2',
+    'done',
+    'for file in "$dir"/*.lua; do',
+    '  [ -f "$file" ] || continue',
+    "  id=${file##*/}; id=${id%.lua}; case $id in ''|*[!0-9]*) continue;; esac",
+    '  stamp=$(stamp "$file") || continue',
+    '  content=$(cat -- "$file") || continue',
+    "  printf '\\036%s\\037%s\\037%s\\n' \"$id\" \"$stamp\" \"$content\"",
+    'done; exit 0'
+  ].join("\n"), "workspace-layout-toggles", String(dir)]
+  for (var key in (forget || {})) args.push(String(key), String(forget[key]))
+  return args
+}
+
+// Super+L belongs to Omarchy, and so does a workspace on which the user pressed
+// it. The plugin lets go there, and it never claims a workspace because of the
+// key. Returns a new document, or null when there is nothing to let go of.
+//
+// Omarchy floats the windows of a workspace and leaves its tiled layout as it
+// is, so the file is the only sign of that mode. followLiveLayouts sees the
+// others. `previous` is null on the first read: a file from an earlier session
+// is not a press, and the document says what the workspace should have.
+function followOmarchyToggles(config, previous, snapshot, workspaceMonitors) {
+  if (!previous) return null
+  var monitors = workspaceMonitors || {}
+  var normalized = normalizeConfig(config)
+  var draft = null
+  for (var key in (snapshot || {})) {
+    if (snapshot[key].layout !== "floating") continue
+    if (previous[key] && previous[key].stamp === snapshot[key].stamp) continue
+    if (!isWorkspaceManaged(normalized, key, monitors[key])) continue
+    if (!draft) draft = JSON.parse(JSON.stringify(normalized))
+    releaseWorkspace(draft, activeProfile(draft), key, monitors[key])
+  }
+  return draft
+}
+
+// Let go of a workspace that somebody else gave another layout.
+//
+// Super+L leaves no file when the next layout is the default of Omarchy, and a
+// key of the user can set a rule directly. The layout that Hyprland runs is
+// then the only sign. `record` holds what earlier replies showed. A layout that
+// never showed up on a workspace was not replaced, it was not there yet. And a
+// new layout counts when 2 replies in a row show it, because a config reload
+// also changes the layouts for a moment.
+//
+// hyprctl can report the name of another Lua layout than the one that runs. So
+// each Lua layout will do for a workspace that should have one of ours.
+function followLiveLayouts(config, reply, record) {
+  var normalized = normalizeConfig(config)
+  var confirmed = (record && record.confirmed) || {}
+  var suspects = (record && record.suspects) || {}
+  var out = { confirmed: {}, suspects: {}, document: null }
+  for (var i = 0; i < reply.ids.length; i++) {
+    var key = reply.ids[i]
+    var monitor = reply.monitors[key]
+    if (!isWorkspaceManaged(normalized, key, monitor)) continue
+    var wanted = layoutIdForWorkspace(normalized, key, monitor)
+    var live = reply.layouts[key]
+    if (isBuiltin(live) ? live === wanted : !isBuiltin(wanted)) {
+      out.confirmed[key] = wanted
+    } else if (isBuiltin(live) && confirmed[key] === wanted) {
+      out.confirmed[key] = wanted
+      if (suspects[key] !== live) {
+        out.suspects[key] = live
+        continue
+      }
+      if (!out.document) out.document = JSON.parse(JSON.stringify(normalized))
+      releaseWorkspace(out.document, activeProfile(out.document), key, monitor)
+    }
   }
   return out
 }
 
-// Write Super+L's choice into the active profile. Returns a new document when
-// something actually changed, or null when the plugin already agrees — callers
-// persist only on a real change, so a file watcher cannot loop.
-//
-// `onlyBuiltins` is the startup scan: a leftover Super+L file must not steal a
-// workspace the user later gave to one of this plugin's layouts. A live write
-// (the key just pressed) is an explicit choice and always wins.
-function followOmarchyToggles(config, assignments, opts) {
-  var options = opts || {}
-  var normalized = normalizeConfig(config)
-  var list = assignments instanceof Array ? assignments : []
-  var draft = null
-  var profile = null
-  for (var i = 0; i < list.length; i++) {
-    var workspace = normalizeWorkspaceId(list[i] && list[i].workspace)
-    var layout = String((list[i] && list[i].layout) || "")
-    if (workspace === null || !isBuiltin(layout)) continue
-    var monitors = options.workspaceMonitors || {}
-    var current = layoutIdForWorkspace(draft || normalized, workspace, monitors[workspace])
-    if (current === layout) continue
-    var onlyBuiltins = list[i].onlyBuiltins === undefined ? options.onlyBuiltins : list[i].onlyBuiltins
-    if (onlyBuiltins && !isBuiltin(current)) continue
-    if (!draft) {
-      draft = JSON.parse(JSON.stringify(normalized))
-      profile = activeProfile(draft)
-    }
-    profile.assignments[workspace] = layout
+// The workspaces that the first document manages and the second one does not.
+// `monitors` names the monitor of each open workspace.
+function releasedWorkspaces(before, after, monitors) {
+  var where = monitors || {}
+  var keys = Object.assign({}, where, activeProfile(before).assignments)
+  return Object.keys(keys).filter(function(key) {
+    return isWorkspaceManaged(before, key, where[key]) && !isWorkspaceManaged(after, key, where[key])
+  })
+}
+
+// Runs before the rules. Somebody else took these workspaces, and the user can
+// pick a layout for one of them before the rules without it have run. The pick
+// is a new claim then, and not the old one that still stands.
+function letGoLua(ids) {
+  if (ids.length === 0) return ""
+  return "do\n  local W = _G.__omarchy_wsl\n  if W and W.let_go then\n" +
+    ids.map(function(id) { return "    W.let_go(" + luaString(id) + ")\n" }).join("") + "  end\nend\n"
+}
+
+// The workspaces whose Super+L file names another layout than the document
+// gives them, because the user picked that one in the panel later. Omarchy reads
+// the file to know where the next press starts, and it skips a menu choice that
+// the file already names. So the file has to go. One that names a layout of this
+// plugin always has to, because only the document says where those go.
+function staleOmarchyToggles(config, snapshot, workspaceMonitors) {
+  var monitors = workspaceMonitors || {}
+  var out = []
+  for (var key in (snapshot || {})) {
+    var managed = isWorkspaceManaged(config, key, monitors[key])
+    if (isOwnLayoutRef(snapshot[key].layout)
+      || (managed && layoutIdForWorkspace(config, key, monitors[key]) !== snapshot[key].layout)) out.push(key)
   }
-  return draft
+  return out
 }
 
 // The pins in the active profile, as a sorted list, so the generated file is
@@ -1703,6 +1967,8 @@ function pinEntries(config) {
       name: pins[match].name || "",
       command: pins[match].command || ""
     }
+    if (pins[match].entry) entry.entry = pins[match].entry
+    if (pins[match].reviewed) entry.reviewed = true
     if (pins[match].group) entry.group = pins[match].group
     out.push(entry)
   }
@@ -1720,6 +1986,17 @@ function pinsForWorkspace(config, workspaceId) {
     if (entries[i].workspace === key) out.push(entries[i])
   }
   return out
+}
+
+// Apps from the first place to the last. The ones without a place come after
+// them, and apps with the same place keep their order.
+function inPlaceOrder(apps) {
+  function first(app) { return app.slots && app.slots.length > 0 ? app.slots[0] : Infinity }
+  return apps.map(function(app, index) { return { app: app, index: index } }).sort(function(a, b) {
+    var left = first(a.app)
+    var right = first(b.app)
+    return left === right ? a.index - b.index : (left < right ? -1 : 1)
+  }).map(function(each) { return each.app })
 }
 
 // Where an app is pinned right now, or "" — the panel says so before a click
@@ -1803,19 +2080,48 @@ function catchedApps(config) {
 // either because a window of it is open or because the machine has a desktop
 // entry for it. A plain string is the degenerate case — a class and nothing
 // else — which is what a running window with no entry amounts to.
+//
+// An installed app hands over the parsed arguments of its entry, and the shell
+// text is made from them here. A caller has no way to pass its own version.
 function normalizeCatalogEntry(value) {
   var raw = (value && typeof value === "object") ? value : { match: value }
   var match = normalizeAppMatch(raw.match)
   if (match === null) return null
   var name = normalizeAppMatch(raw.name)
+  var args = argumentList(raw.args)
   return {
     match: match,
     name: name === null ? match : name,
-    command: String(raw.command || ""),
+    // The id and the parsed arguments of the desktop entry. Empty for a window
+    // that has no entry.
+    id: normalizeEntryId(raw.id),
+    args: args,
+    // The unparsed `Exec` line. Only legacyLaunchTexts reads it, to recognize
+    // what an older release saved. It never runs.
+    exec: String(raw.exec || ""),
+    command: args.length > 0 ? shellCommandFromArgs(args) : String(raw.command || ""),
     // A command that needs a terminal wrapped around it before it is a window.
     terminal: raw.terminal === true,
     running: raw.running === true
   }
+}
+
+// The catalogue by window class and by entry id. The first entry of a class
+// wins, so a caller can order its own preferences. The panel builds this once
+// for each read of the machine's entries and passes it on. An index that comes
+// back in is returned as it is.
+function catalogIndex(catalog) {
+  if (catalog && catalog.byMatch && catalog.byId) return catalog
+  var list = (catalog instanceof Array) ? catalog : []
+  var index = { entries: [], byMatch: {}, byId: {}, legacy: {} }
+  for (var i = 0; i < list.length; i++) {
+    var entry = normalizeCatalogEntry(list[i])
+    if (entry === null) continue
+    index.entries.push(entry)
+    if (!index.byMatch[entry.match]) index.byMatch[entry.match] = entry
+    if (entry.id !== "" && !index.byId[entry.id]) index.byId[entry.id] = entry
+  }
+  return index
 }
 
 // The Apps search. Empty query lists what is pinned here and nothing else, so
@@ -1836,24 +2142,16 @@ function searchApps(config, workspaceId, catalog, query, limit) {
   var needle = typed === null ? "" : typed.toLowerCase()
   var cap = (limit === undefined || limit === null) ? 6 : limit
   var pinned = key === null ? [] : pinsForWorkspace(config, key)
-  var list = (catalog instanceof Array) ? catalog : []
+  var index = catalogIndex(catalog)
+  var known = index.byMatch
   var i
-
-  var known = {}
-  for (i = 0; i < list.length; i++) {
-    var entry = normalizeCatalogEntry(list[i])
-    if (entry === null) continue
-    // First writer wins so a caller can order its own preferences; the panel
-    // puts desktop entries in front of bare window classes.
-    if (!known[entry.match]) known[entry.match] = entry
-  }
 
   var rows = []
   var here = {}
   for (i = 0; i < pinned.length; i++) {
     var pin = pinned[i]
     here[pin.match] = true
-    var pinEntry = known[pin.match]
+    var pinEntry = known[pin.match] || (pin.entry ? index.byId[pin.entry] : undefined)
     // A search narrows the pinned rows too. With nothing typed they are the
     // whole list, which is the point of the section; while typing, a pin that
     // has nothing to do with the query is in the way.
@@ -1861,14 +2159,17 @@ function searchApps(config, workspaceId, catalog, query, limit) {
       var pinName = (pinEntry ? pinEntry.name : pin.match).toLowerCase()
       if (pinName.indexOf(needle) === -1 && pin.match.toLowerCase().indexOf(needle) === -1) continue
     }
+    var launcher = pinLauncher(pin, index)
     rows.push({
       match: pin.match,
       name: pin.name || (pinEntry ? pinEntry.name : pin.match),
-      command: pinEntry ? pinEntry.command : "",
-      terminal: pinEntry ? pinEntry.terminal : false,
-      running: pinEntry ? pinEntry.running : false,
+      running: known[pin.match] ? known[pin.match].running : false,
       pinned: true,
       slots: pin.slots,
+      group: pin.group || 0,
+      // `command`, `app`, `review` or `none`: what opens this app, for the row
+      // that says why the workspace button leaves it out.
+      launcher: launcher.kind,
       elsewhere: "",
       literal: false
     })
@@ -1908,11 +2209,11 @@ function searchApps(config, workspaceId, catalog, query, limit) {
       rows.push({
         match: found.match,
         name: found.name,
-        command: found.command,
-        terminal: found.terminal,
         running: found.running,
         pinned: false,
         slots: [],
+        group: 0,
+        launcher: found.command === "" ? "none" : "app",
         elsewhere: pinnedWorkspace(config, found.match),
         literal: false
       })
@@ -1923,16 +2224,149 @@ function searchApps(config, workspaceId, catalog, query, limit) {
     rows.push({
       match: typed,
       name: typed,
-      command: "",
-      terminal: false,
       running: false,
       pinned: false,
       slots: [],
+      group: 0,
+      launcher: "none",
       elsewhere: pinnedWorkspace(config, typed),
       literal: true
     })
   }
   return { rows: rows, hidden: hidden }
+}
+
+// ----------------------------------------------------------------- launchers
+
+// Every text an older release could have saved on a pin for this entry.
+//
+// 1.4.1 quoted each argument. The releases before it joined the arguments with
+// spaces, or kept the raw `Exec` line when there were none. For a terminal app
+// they saved the text after the terminal was wrapped around it, under the class
+// of the pin. The same function wraps it here, so the two texts are equal.
+function legacyLaunchTexts(entry, match) {
+  var plain = [entry.args.join(" "), entry.exec, shellCommandFromArgs(entry.args)]
+  var out = []
+  function add(text) {
+    var clean = cleanCommand(text)
+    if (clean === "") return
+    out.push(clean)
+    if (clean.length > LEGACY_COMMAND_LENGTH) out.push(clean.slice(0, LEGACY_COMMAND_LENGTH).trim())
+  }
+  for (var i = 0; i < plain.length; i++) {
+    if (cleanCommand(plain[i]) === "") continue
+    add(plain[i])
+    if (!entry.terminal) continue
+    for (var t = 0; t < TERMINALS.length; t++) add(terminalLaunch(TERMINALS[t].id, match, plain[i]))
+    add(terminalLaunch("", match, plain[i]))
+  }
+  return out
+}
+
+// The desktop entry that an unmarked command came from, or null.
+//
+// The text only selects the entry. The launch then builds its command from the
+// entry, so nothing in the old text reaches a shell. Two entries that explain
+// the same text are an answer only when they run the same thing. A text that
+// looks harmless is not enough: the old join lost the argument boundaries.
+function legacyEntry(match, command, index) {
+  var memo = match + "\n" + command
+  if (index.legacy[memo] !== undefined) return index.legacy[memo]
+  var found = null
+  for (var i = 0; i < index.entries.length; i++) {
+    var entry = index.entries[i]
+    if (entry.id === "" || entry.command === "") continue
+    if (legacyLaunchTexts(entry, match).indexOf(command) === -1) continue
+    if (found !== null && (found.command !== entry.command || found.terminal !== entry.terminal)) {
+      found = null
+      break
+    }
+    if (found === null) found = entry
+  }
+  index.legacy[memo] = found
+  return found
+}
+
+// What opens a pinned app. This is the only place that decides it, so the
+// button, the command line and the login plan all follow the same rule.
+//
+//   command  text the user wrote, and only with the mark that says so
+//   app      a desktop entry, whose arguments are quoted again for each launch
+//   review   text without the mark that no installed entry explains
+//   none     nothing on this machine opens this class
+//
+// A `review` pin has no command here. A caller cannot start it by mistake.
+function pinLauncher(pin, index) {
+  if (pin.command && pin.reviewed === true) {
+    return { kind: "command", command: pin.command, entry: "", terminal: false, windowClass: "" }
+  }
+  var entry = pin.command ? legacyEntry(pin.match, pin.command, index) : null
+  if (pin.command && entry === null) {
+    return { kind: "review", command: "", entry: "", terminal: false, windowClass: "" }
+  }
+  if (entry === null && pin.entry) entry = index.byId[pin.entry] || null
+  if (entry === null) entry = index.byMatch[pin.match] || null
+  if (entry === null || entry.command === "") {
+    return { kind: "none", command: "", entry: "", terminal: false, windowClass: "" }
+  }
+  return {
+    kind: "app",
+    command: entry.command,
+    entry: entry.id,
+    terminal: entry.terminal,
+    // A pin that already has a class of its own asks the terminal for exactly
+    // that class. Without one, the panel makes a new class for it.
+    windowClass: entry.terminal && pin.match !== entry.match && isTerminalClass(pin.match) ? pin.match : ""
+  }
+}
+
+// The pins of a workspace that wait for the user, because an older release
+// saved their command and nothing installed explains it.
+function pinsToReview(config, workspaceId, catalog) {
+  var pins = pinsForWorkspace(config, workspaceId)
+  var index = catalogIndex(catalog)
+  var out = []
+  for (var i = 0; i < pins.length; i++) {
+    if (pinLauncher(pins[i], index).kind !== "review") continue
+    out.push({ match: pins[i].match, name: pins[i].name || pins[i].match, command: pins[i].command })
+  }
+  return out
+}
+
+// Replace each saved text that an installed entry explains with a reference to
+// that entry, in every profile. Null when there is nothing to replace. This is
+// what keeps a pin working after an update changes the entry's arguments.
+function rebuiltPins(config, catalog) {
+  var draft = normalizeConfig(config)
+  var index = catalogIndex(catalog)
+  var changed = false
+  for (var i = 0; i < draft.profiles.length; i++) {
+    var pins = draft.profiles[i].pins
+    for (var match in pins) {
+      var pin = pins[match]
+      if (!pin.command || pin.reviewed === true) continue
+      var entry = legacyEntry(match, pin.command, index)
+      if (entry === null) continue
+      delete pin.command
+      pin.entry = entry.id
+      changed = true
+    }
+  }
+  return changed ? draft : null
+}
+
+// The pin of an app whose window turned out to have another class. It keeps
+// everything it had. `entryId` is the entry that the launch used, because the
+// new class may be one that no entry on the machine mentions.
+function learnedPin(pin, from, entryId) {
+  var next = { workspace: pin.workspace, slots: pin.slots, name: pin.name || from, group: pin.group || 0 }
+  carryLauncher(pin, next)
+  var entry = normalizeEntryId(entryId)
+  if (entry !== "" && next.reviewed !== true) {
+    next.entry = entry
+    delete next.command
+  }
+  return normalizePin(next)
 }
 
 // What the workspace is short of: for every app pinned here, how many more of
@@ -1945,28 +2379,18 @@ function searchApps(config, workspaceId, catalog, query, limit) {
 //
 // `present` maps a window class to how many of its windows are on this
 // workspace right now.
+//
+// Everything in the answer can be started. A pin that waits for a review is not
+// in it. pinsToReview lists those.
 function missingApps(config, workspaceId, catalog, present, tiledPresent) {
   var pins = pinsForWorkspace(config, workspaceId)
-  var list = (catalog instanceof Array) ? catalog : []
   var here = (present && typeof present === "object") ? present : {}
-  var known = {}
-  var i
-  for (i = 0; i < list.length; i++) {
-    var entry = normalizeCatalogEntry(list[i])
-    if (entry === null || known[entry.match]) continue
-    known[entry.match] = entry
-  }
-
+  var index = catalogIndex(catalog)
   var out = []
-  for (i = 0; i < pins.length; i++) {
-    var found = known[pins[i].match]
-    // What the pin remembers wins: it is the command that actually produced a
-    // window of this class, which for a terminal app or a webapp is something
-    // no desktop entry could have told us.
-    var command = pins[i].command || (found ? found.command : "")
-    // Nothing to run: the machine has no launcher for this class, and nobody
-    // has told us one — which is what a hand-typed matcher usually is.
-    if (command === "") continue
+  for (var i = 0; i < pins.length; i++) {
+    var launcher = pinLauncher(pins[i], index)
+    if (launcher.command === "") continue
+    var found = index.byMatch[pins[i].match] || index.byId[launcher.entry]
     var wanted = pins[i].group || (pins[i].slots.length > 0 ? pins[i].slots.length : 1)
     var counts = pins[i].group && tiledPresent ? tiledPresent : here
     var classes = slotKeys(pins[i].match)
@@ -1978,9 +2402,10 @@ function missingApps(config, workspaceId, catalog, present, tiledPresent) {
       match: pins[i].match,
       name: pins[i].name || (found ? found.name : pins[i].match),
       workspace: pins[i].workspace,
-      command: command,
-      // A remembered command is already whatever it needs to be.
-      terminal: pins[i].command === "" && found ? found.terminal : false,
+      command: launcher.command,
+      entry: launcher.entry,
+      terminal: launcher.terminal,
+      windowClass: launcher.windowClass,
       count: wanted - have
     })
   }
@@ -2096,10 +2521,17 @@ var TERMINALS = [
   { id: "wezterm", classFlag: "--class=", exec: "start --" }
 ]
 
+// A class that every terminal accepts: at least two elements with a dot between
+// them, letters, digits, `_` and `-`, and no element that starts with a digit.
+// These characters are also literal in a shell, so the class needs no quotes.
+function isTerminalClass(value) {
+  return /^[A-Za-z_-][A-Za-z0-9_-]*(\.[A-Za-z_-][A-Za-z0-9_-]*)+$/.test(String(value || ""))
+}
+
 // The window class to ask a terminal for. Not the class the user typed: GTK
 // refuses an app id with no dot in it, so ghostty ignores `--class=nvim`
 // outright and a terminal app has to be given a name of our own making. The
-// pin learns it from the window that appears, and keeps beside it the command
+// pin learns it from the window that appears, and keeps beside it the entry
 // that produced it.
 function terminalClassFor(match, workspaceId, config) {
   var clean = normalizeAppMatch(match)
@@ -2131,15 +2563,19 @@ function terminalSpec(id) {
 // argument such as a webapp URL holding `;`, `$(...)` or a quote must not reach
 // the shell bare. Every argument goes through `shellQuote`.
 function shellCommandFromArgs(args) {
-  // QML hands over `list<string>` as a sequence wrapper. `Array.isArray` says
-  // false for it, `instanceof Array` says true. Accept both, and any
-  // array-like value with a numeric length.
-  if (args === null || args === undefined || typeof args === "string") return ""
+  return argumentList(args).map(shellQuote).join(" ")
+}
+
+// QML hands over `list<string>` as a sequence wrapper. `Array.isArray` says
+// false for it, `instanceof Array` says true. Accept both, and any array-like
+// value with a numeric length. The answer is a real array of strings.
+function argumentList(args) {
+  if (args === null || args === undefined || typeof args === "string") return []
   var isList = args instanceof Array || Array.isArray(args)
-  if (!isList && !(typeof args === "object" && typeof args.length === "number")) return ""
-  var parts = []
-  for (var i = 0; i < args.length; i++) parts.push(shellQuote(args[i]))
-  return parts.join(" ")
+  if (!isList && !(typeof args === "object" && typeof args.length === "number")) return []
+  var out = []
+  for (var i = 0; i < args.length; i++) out.push(String(args[i]))
+  return out
 }
 
 // The command that opens `command` in a terminal window called `appClass`.
@@ -2155,7 +2591,7 @@ function terminalLaunch(terminal, appClass, command) {
   // keeps its own class; only a fresh process can be given another.
   if (spec.id === "ghostty") parts.push("--gtk-single-instance=false")
   var cls = normalizeAppMatch(appClass)
-  if (cls !== null) parts.push(spec.classFlag + cls)
+  if (cls !== null) parts.push(spec.classFlag + (/^[A-Za-z0-9_.-]+$/.test(cls) ? cls : shellQuote(cls)))
   if (spec.exec !== "") parts.push(spec.exec)
   parts.push(cmd)
   return parts.join(" ")
@@ -2270,7 +2706,7 @@ function swappedPins(pins, workspaceId, a, b) {
     slots.sort(function(x, y) { return x - y })
     var next = { workspace: pin.workspace, slots: slots }
     if (pin.name) next.name = pin.name
-    if (pin.command) next.command = pin.command
+    carryLauncher(pin, next)
     if (pin.group) next.group = pin.group
     out[match] = next
   }
@@ -2279,122 +2715,265 @@ function swappedPins(pins, workspaceId, a, b) {
 
 // ------------------------------------------------------------- moving places
 
-// The layout as slots of parts of pieces, each piece carrying the apps pinned
-// to it. Everything about a drop is easier to say in this shape than in
-// weights, cells and place numbers — and turning it back afterwards renumbers
-// the pins for free, which is the part that is easy to get wrong.
-function placeTree(layout, pins, workspaceId) {
-  var spec = normalizeLayout(layout)
-  var apps = slotApps({ profiles: [{ name: "x", pins: pins || {}, fallback: "dwindle" }],
-    activeProfile: "x", layouts: [] }, workspaceId)
-  var addresses = placeAddresses(spec, totalCells(spec.cells))
-
-  var number = {}
-  for (var i = 0; i < addresses.length; i++) {
-    var at = addresses[i]
-    number[at.slot + ":" + at.part + ":" + at.piece] = i + 1
-  }
-
-  var slots = []
-  for (var s = 0; s < spec.weights.length; s++) {
-    var parts = []
-    for (var p = 0; p < spec.cells[s].length; p++) {
-      var split = partSplit(spec.cells[s][p])
-      var count = split.length > 1 ? split.length : 1
-      var pieces = []
-      for (var q = 0; q < count; q++) {
-        var place = number[s + ":" + p + ":" + q]
-        pieces.push({
-          weight: split.length > 1 ? split[q] : 100,
-          apps: (place !== undefined && apps.length >= place) ? apps[place - 1].slice() : []
-        })
-      }
-      parts.push({ weight: partWeight(spec.cells[s][p]), pieces: pieces })
-    }
-    slots.push({ weight: spec.weights[s], parts: parts })
-  }
-  return slots
+// The layout as slots of parts of pieces, each piece with the number of its
+// place. Everything about an edit is easier to say in this form than in
+// weights and cells. The numbers travel with the pieces, so the windows and the
+// apps that hold on to a number travel too.
+function placeTree(spec) {
+  var numbers = placeNumbers(spec)
+  var next = 0
+  return spec.weights.map(function(weight, s) {
+    return { weight: weight, parts: spec.cells[s].map(function(part) {
+      var split = partSplit(part)
+      return { weight: partWeight(part), pieces: (split.length > 1 ? split : [100]).map(function(each) {
+        return { weight: each, number: numbers[next++] }
+      }) }
+    }) }
+  })
 }
 
-// Back to a layout, and to the pins that go with it: an app's places are
-// wherever its name ended up in the tree, numbered in the new fill order.
-function placeTreeToShape(layout, slots, pins, workspaceId) {
-  var spec = normalizeLayout(layout)
+// Back to a shape: `weights`, `cells` and `numbers`. A new place has the number
+// 0 in the tree and gets the first free one. When places are gone the numbers
+// above them close up, and `moved` says where each old number is now, 0 for
+// nowhere. `joined` names the place that took over another one.
+function treeShape(spec, slots, joined) {
   var weights = []
   var cells = []
-  var kept = []
-  var i, j, q
-
-  for (i = 0; i < slots.length; i++) {
+  var found = []
+  slots.forEach(function(slot) {
     var parts = []
-    for (j = 0; j < slots[i].parts.length; j++) {
-      var part = slots[i].parts[j]
-      if (part.pieces.length === 0) continue
-      if (part.pieces.length === 1) parts.push(part.weight)
-      else {
-        var inner = []
-        for (q = 0; q < part.pieces.length; q++) inner.push(part.pieces[q].weight)
-        parts.push({ weight: part.weight, parts: inner })
-      }
-    }
-    if (parts.length === 0) continue
-    weights.push(slots[i].weight)
+    slot.parts.forEach(function(part) {
+      var pieces = part.pieces.filter(function(piece) { return !piece.gone })
+      if (pieces.length === 0) return
+      pieces.forEach(function(piece) { found.push(piece.number) })
+      parts.push(pieces.length === 1 ? part.weight
+        : { weight: part.weight, parts: pieces.map(function(piece) { return piece.weight }) })
+    })
+    if (parts.length === 0) return
+    weights.push(slot.weight)
     cells.push(parts)
-    kept.push(i)
-  }
+  })
   if (weights.length === 0) return null
 
-  var shape = normalizeLayout({
-    id: spec.id, name: spec.name, kind: spec.kind, orientation: spec.orientation,
-    overflow: spec.overflow, fill: spec.fill, underfill: spec.underfill,
-    gridColumns: spec.gridColumns, weights: weights, cells: cells
+  var numbers = closedUp(found)
+  var moved = {}
+  for (var old = 1; old <= totalCells(spec.cells); old++) {
+    var at = found.indexOf(joined && joined[old] ? joined[old] : old)
+    moved[old] = at === -1 ? 0 : numbers[at]
+  }
+  return { weights: normalizeWeights(weights, weights.length),
+    cells: normalizeCells(cells, weights.length), numbers: numbers, moved: moved }
+}
+
+// Numbers with gaps, and with 0 for a new place, as 1 to N in the same order.
+function closedUp(found) {
+  var ranked = found.map(function(number, index) { return index })
+  ranked.sort(function(a, b) {
+    return (found[a] || found.length + MAX_SLOTS) - (found[b] || found.length + MAX_SLOTS) || a - b
   })
+  var out = []
+  for (var i = 0; i < ranked.length; i++) out[ranked[i]] = i + 1
+  return out
+}
 
-  var addresses = placeAddresses(shape, totalCells(shape.cells))
+// New sizes for the same places: a divider that moves, "Even out", and the extra
+// windows that become places. Each place on the canvas keeps its number.
+function resizedShape(layout, windowCount, weights, cells) {
+  var spec = normalizeLayout(layout)
   var number = {}
-  for (i = 0; i < addresses.length; i++) {
-    var at = addresses[i]
-    number[at.slot + ":" + at.part + ":" + at.piece] = i + 1
+  placeAddresses(spec, Math.max(totalCells(spec.cells), Number(windowCount) || 0)).forEach(function(at, index) {
+    number[at.slot + ":" + at.part + ":" + at.piece] = index + 1
+  })
+  var w = normalizeWeights(weights, weights.length)
+  var c = normalizeCells(cells, w.length)
+  var found = []
+  for (var s = 0; s < c.length; s++) {
+    for (var p = 0; p < c[s].length; p++) {
+      for (var q = 0; q < partPieces(c[s][p]); q++) found.push(number[s + ":" + p + ":" + q] || 0)
+    }
+  }
+  return { weights: w, cells: c, numbers: closedUp(found) }
+}
+
+// The layout to cut when `place` is a tile that extra windows are drawn in: the
+// same shape with that stack written down, so the cut goes through the tile the
+// user sees. Any other place is cut in the layout as it is.
+function drawnLayout(layout, place, windowCount) {
+  var spec = normalizeLayout(layout)
+  var base = totalCells(spec.cells)
+  var n = Math.min(MAX_SLOTS, Math.round(Number(windowCount) || 0))
+  if (spec.kind === "grid" || n <= base) return spec
+  var at = placeAddresses(spec, n)[place - 1]
+  var stack = spec.overflow === "extend" ? -1 : (spec.overflow === "first" ? 0 : spec.weights.length - 1)
+  if (!at || (place <= base && at.slot !== stack)) return spec
+  var grown = growForCount(spec.weights, spec.cells, spec.overflow, n)
+  var shape = resizedShape(spec, n, grown.weights, grown.cells)
+  spec.weights = shape.weights
+  spec.cells = shape.cells
+  spec.numbers = shape.numbers
+  return normalizeLayout(spec)
+}
+
+// Where a place is in the tree, or null for a number without a place.
+function placeAddress(spec, place) {
+  if (spec.kind === "grid") return null
+  return placeAddresses(spec, totalCells(spec.cells))[Math.round(Number(place)) - 1] || null
+}
+
+// Cut the place at `at` in two and put `piece` in the half by `edge`. Three
+// levels are enough for any cut: a slot with one thing in it becomes two slots,
+// a part of a slot divides along the grain, and across the grain the part gets
+// another one beside it.
+function cutPlace(spec, slots, at, edge, piece) {
+  var after = edge === "left" || edge === "top" ? 0 : 1
+  var along = (edge === "left" || edge === "right") === (spec.orientation !== "rows")
+  var slot = slots[at.slot]
+  var part = slot.parts[at.part]
+  if (along && slot.parts.length === 1 && part.pieces.length === 1) {
+    slot.weight /= 2
+    slots.splice(at.slot + after, 0, { weight: slot.weight, parts: [{ weight: 100, pieces: [piece] }] })
+  } else if (along) {
+    part.pieces[at.piece].weight /= 2
+    piece.weight = part.pieces[at.piece].weight
+    part.pieces.splice(at.piece + after, 0, piece)
+  } else {
+    part.weight /= 2
+    slot.parts.splice(at.part + after, 0, { weight: part.weight, pieces: [piece] })
+  }
+}
+
+// Cut one place in two. The half that is new is empty and has the last number.
+// "along" is side by side in a layout of columns, and "across" is the other way.
+function splitPlace(layout, place, direction, windowCount) {
+  var spec = drawnLayout(layout, place, windowCount)
+  var at = placeAddress(spec, place)
+  if (at === null || totalCells(spec.cells) >= MAX_SLOTS) return null
+  var slots = placeTree(spec)
+  var sideways = (direction === "along") === (spec.orientation !== "rows")
+  cutPlace(spec, slots, at, sideways ? "right" : "bottom", { weight: 100, number: 0 })
+  return treeShape(spec, slots)
+}
+
+// The way back from a split: the pieces of a part become one, or else the parts
+// of the slot do. The lowest number stays, with the apps of all of them.
+function mergePlaces(layout, place) {
+  var spec = normalizeLayout(layout)
+  var at = placeAddress(spec, place)
+  if (at === null) return null
+  var slots = placeTree(spec)
+  var slot = slots[at.slot]
+  var part = slot.parts[at.part]
+  var group = part.pieces.length > 1 ? part.pieces : slot.parts.reduce(function(all, each) {
+    return all.concat(each.pieces)
+  }, [])
+  if (group.length < 2) return null
+  var numbers = group.map(function(piece) { return piece.number })
+  var kept = Math.min.apply(null, numbers)
+  var joined = {}
+  numbers.forEach(function(number) { joined[number] = kept })
+  if (part.pieces.length > 1) part.pieces = [{ weight: 100, number: kept }]
+  else slot.parts = [{ weight: 100, pieces: [{ weight: 100, number: kept }] }]
+  return treeShape(spec, slots, joined)
+}
+
+// Take one place out. The neighbour before it gets the room, or the one after
+// the first: the rule that a tiling window manager has for a window that closes.
+function removePlace(layout, place) {
+  var spec = normalizeLayout(layout)
+  var at = placeAddress(spec, place)
+  if (at === null) return null
+  var slots = placeTree(spec)
+  var slot = slots[at.slot]
+  var part = slot.parts[at.part]
+  var list = part.pieces.length > 1 ? part.pieces : (slot.parts.length > 1 ? slot.parts : slots)
+  if (list.length < 2) return null
+  var index = list === part.pieces ? at.piece : (list === slot.parts ? at.part : at.slot)
+  list[index === 0 ? 1 : index - 1].weight += list[index].weight
+  list.splice(index, 1)
+  return treeShape(spec, slots)
+}
+
+// One column more or less, for the buttons below the canvas. Equal columns stay
+// equal. Otherwise "more" cuts the widest one in two, and "less" joins the two
+// neighbours that take the least room, so one is the way back from the other.
+function steppedShape(layout, step) {
+  var spec = normalizeLayout(layout)
+  if (spec.kind === "grid") return null
+  var w = spec.weights
+  var slots = placeTree(spec)
+  var widest = w.indexOf(Math.max.apply(null, w))
+  var even = w[widest] - Math.min.apply(null, w) < 1
+
+  if (step > 0) {
+    if (totalCells(spec.cells) >= MAX_SLOTS) return null
+    if (!even) slots[widest].weight /= 2
+    slots.splice(even ? slots.length : widest + 1, 0,
+      { weight: slots[widest].weight, parts: [{ weight: 100, pieces: [{ weight: 100, number: 0 }] }] })
+    return treeShape(spec, slots)
   }
 
-  var wanted = {}
-  for (i = 0; i < kept.length; i++) {
-    var live = 0
-    for (j = 0; j < slots[kept[i]].parts.length; j++) {
-      var source = slots[kept[i]].parts[j]
-      if (source.pieces.length === 0) continue
-      for (q = 0; q < source.pieces.length; q++) {
-        var place = number[i + ":" + live + ":" + q]
-        var here = source.pieces[q].apps
-        for (var a = 0; a < here.length; a++) {
-          if (!wanted[here[a]]) wanted[here[a]] = []
-          if (place !== undefined && wanted[here[a]].indexOf(place) === -1) wanted[here[a]].push(place)
-        }
-      }
-      live++
-    }
-  }
+  if (w.length < 2) return null
+  var at = w.length - 2
+  for (var i = w.length - 3; i >= 0; i--) if (w[i] + w[i + 1] < w[at] + w[at + 1] - 1) at = i
+  // The places inside a column are work too, so the one with fewer goes.
+  var gone = totalCells([spec.cells[at + 1]]) > totalCells([spec.cells[at]]) ? at : at + 1
+  slots[gone === at ? at + 1 : at].weight += slots[gone].weight
+  slots.splice(gone, 1)
+  if (even) slots.forEach(function(slot) { slot.weight = 100 })
+  return treeShape(spec, slots)
+}
 
-  var key = normalizeWorkspaceKey(workspaceId)
-  var out = {}
-  var input = (pins && typeof pins === "object") ? pins : {}
-  for (var match in input) {
-    var pin = normalizePin(input[match])
-    if (pin === null) continue
-    if (key === null || pin.workspace !== key) {
-      out[match] = input[match]
-      continue
+// What the menu of a place can offer.
+function placeActions(layout, place) {
+  var spec = normalizeLayout(layout)
+  var total = totalCells(spec.cells)
+  var at = placeAddress(spec, place)
+  var out = { split: spec.kind !== "grid" && total < MAX_SLOTS, merge: false, remove: "" }
+  if (at === null || total < 2) return out
+  out.merge = totalCells([spec.cells[at.slot]]) > 1
+  out.remove = out.merge ? "place" : (spec.orientation === "rows" ? "row" : "column")
+  return out
+}
+
+// Write a new shape on a layout of the document. Where numbers changed, the apps
+// follow them in every profile, on each workspace that has this layout.
+function applyShape(config, layoutId, shape, workspaceMonitors) {
+  var layout = findLayout(config, layoutId)
+  if (layout === null || !shape) return
+  layout.weights = shape.weights
+  layout.cells = shape.cells
+  layout.numbers = shape.numbers
+  if (!shape.moved) return
+
+  function follow(slots) {
+    var out = []
+    for (var i = 0; i < slots.length; i++) {
+      var now = shape.moved[slots[i]] === undefined ? slots[i] : shape.moved[slots[i]]
+      if (now > 0 && out.indexOf(now) === -1) out.push(now)
     }
-    var next = {
-      workspace: pin.workspace,
-      slots: (wanted[match] || []).sort(function(x, y) { return x - y })
-    }
-    if (pin.name) next.name = pin.name
-    if (pin.command) next.command = pin.command
-    if (pin.group) next.group = pin.group
-    out[match] = next
+    return out.sort(function(a, b) { return a - b })
   }
-  return { weights: shape.weights, cells: shape.cells, pins: out }
+  var monitors = workspaceMonitors || {}
+  config.profiles.forEach(function(profile) {
+    for (var match in (profile.pins || {})) {
+      var pin = profile.pins[match]
+      var runs = layoutIdForWorkspace({ profiles: [profile], activeProfile: profile.name },
+        pin.workspace, monitors[pin.workspace])
+      if (runs === layoutId) pin.slots = follow(pin.slots || [])
+    }
+    var rules = profile.catches ? profile.catches[layoutId] : null
+    for (var app in (rules || {})) {
+      rules[app].slots = follow(rules[app].slots || [])
+      if (rules[app].slots.length === 0) delete rules[app]
+    }
+  })
+}
+
+// Whether an edit has a result that is not what the layout has now.
+function changesShape(layout, shape) {
+  var spec = normalizeLayout(layout)
+  return !!shape && JSON.stringify([spec.weights, spec.cells, placeNumbers(spec)])
+    !== JSON.stringify([shape.weights, shape.cells, shape.numbers])
 }
 
 // Which edges of a place can be dropped on: all four, for any place of a ratio
@@ -2409,77 +2988,39 @@ function dropDirections(layout, place) {
 }
 
 // Drop one place onto an edge of another: the place being carried is taken out
-// of the shape, the place under the cursor is cut in two, and the apps land in
-// the half nearest the edge. What a tiling window manager does when you move a
-// window onto the side of another, except that it is written down.
-function movePlaceInto(layout, pins, workspaceId, fromPlace, toPlace, edge) {
-  var spec = normalizeLayout(layout)
-  if (spec.kind === "grid") return null
+// of the shape, the place under the cursor is cut in two, and the carried one
+// is the half nearest the edge. What a tiling window manager does when you move
+// a window onto the side of another, except that it is written down. The room
+// it came from is shared out.
+function movePlace(layout, fromPlace, toPlace, edge, windowCount) {
   var from = Math.round(Number(fromPlace))
   var to = Math.round(Number(toPlace))
-  if (!isFiniteNumber(from) || !isFiniteNumber(to) || from === to) return null
-  if (!dropDirections(spec, to)[edge]) return null
+  var spec = drawnLayout(drawnLayout(layout, from, windowCount), to, windowCount)
+  var source = placeAddress(spec, from)
+  var target = placeAddress(spec, to)
+  if (source === null || target === null || from === to || !dropDirections(spec, to)[edge]) return null
 
-  var addresses = placeAddresses(spec, totalCells(spec.cells))
-  if (from > addresses.length || to > addresses.length || from < 1 || to < 1) return null
-  var source = { slot: addresses[from - 1].slot, part: addresses[from - 1].part,
-    piece: addresses[from - 1].piece }
-  var target = addresses[to - 1]
-
-  var slots = placeTree(spec, pins, workspaceId)
-  var carried = slots[source.slot].parts[source.part].pieces[source.piece].apps.slice()
-  var first = edge === "left" || edge === "top"
-  var alongEdges = spec.orientation === "rows"
-    ? { top: true, bottom: true } : { left: true, right: true }
-
-  if (alongEdges[edge]) {
-    var slot = slots[target.slot]
-    var part = slot.parts[target.part]
-    if (slot.parts.length === 1 && part.pieces.length === 1) {
-      // A slot holding one thing: it becomes two slots side by side.
-      var half = slot.weight / 2
-      slot.weight = half
-      slots.splice(target.slot + (first ? 0 : 1), 0,
-        { weight: half, parts: [{ weight: 100, pieces: [{ weight: 100, apps: carried }] }] })
-      if (source.slot >= target.slot + (first ? 0 : 1)) source.slot += 1
-    } else {
-      // A part of a slot: the part divides along the grain instead, which is
-      // the level that lets a stacked half become two columns.
-      var piece = part.pieces[target.piece]
-      var share = piece.weight / 2
-      piece.weight = share
-      part.pieces.splice(target.piece + (first ? 0 : 1), 0, { weight: share, apps: carried })
-      if (source.slot === target.slot && source.part === target.part
-        && source.piece >= target.piece + (first ? 0 : 1)) source.piece += 1
-    }
-  } else {
-    var into = slots[target.slot]
-    var whole = into.parts[target.part]
-    var band = whole.weight / 2
-    whole.weight = band
-    into.parts.splice(target.part + (first ? 0 : 1), 0,
-      { weight: band, pieces: [{ weight: 100, apps: carried }] })
-    if (source.slot === target.slot && source.part >= target.part + (first ? 0 : 1)) source.part += 1
-  }
-
-  // Take the carried place out. A part or a slot left holding nothing goes
-  // too, and its room is shared out by the normalizing on the way back.
-  var origin = slots[source.slot].parts[source.part]
-  origin.pieces.splice(source.piece, 1)
-  if (origin.pieces.length === 0) slots[source.slot].parts.splice(source.part, 1)
-
-  return placeTreeToShape(spec, slots, pins, workspaceId)
+  var slots = placeTree(spec)
+  slots[source.slot].parts[source.part].pieces[source.piece].gone = true
+  cutPlace(spec, slots, target, edge, { weight: 100, number: from })
+  return treeShape(spec, slots)
 }
 
-// A catch is a place number too, so a drop or a swap renumbers it exactly the
-// way it renumbers a pin — and getting that wrong is the bug docs/development.md warns
-// about: remove one place and every other number moves under you.
-//
-// Rather than teach the tree about two kinds of app claim, the catches are
-// handed to the same functions dressed as pins on the workspace being edited.
-// The shape those produce is identical either way — it is built from weights
-// and parts, never from what is sitting in them — so only the numbering is
-// read back.
+// Trade the numbers of two places. For a place without a window: the window of
+// the other one then goes there, and so does the next that opens.
+function swappedNumbers(layout, a, b) {
+  var spec = normalizeLayout(layout)
+  if (placeAddress(spec, a) === null || placeAddress(spec, b) === null || a === b) return null
+  var moved = {}
+  moved[a] = b
+  moved[b] = a
+  return { weights: spec.weights, cells: spec.cells, moved: moved,
+    numbers: placeNumbers(spec).map(function(number) { return moved[number] || number }) }
+}
+
+// A catch is a place number too, so a swap renumbers it exactly the way it
+// renumbers a pin. The catches are handed to the same function dressed as pins
+// on one workspace, and only the numbers are read back.
 var CATCH_WORKSPACE = "1"
 
 function catchesAsPins(rules) {
@@ -2509,15 +3050,6 @@ function pinsAsCatches(pins, before) {
   return out
 }
 
-// The catches of the layout a drop is reshaping, renumbered onto the new shape.
-function movedCatches(layout, rules, fromPlace, toPlace, edge) {
-  var moved = movePlaceInto(layout, catchesAsPins(rules), CATCH_WORKSPACE,
-    fromPlace, toPlace, edge)
-  if (!moved) return null
-  return pinsAsCatches(moved.pins, rules)
-}
-
-// The same for a swap, which only exchanges two numbers.
 function swappedCatches(rules, a, b) {
   return pinsAsCatches(swappedPins(catchesAsPins(rules), CATCH_WORKSPACE, a, b), rules)
 }
@@ -2703,64 +3235,155 @@ function compareWorkspaceKeys(a, b) {
   return String(a).localeCompare(String(b))
 }
 
-function captureClients(clients, workspace) {
+// `monitors` is what `hyprctl -j monitors` prints. It says which part of the
+// screen the tiled windows share, so that the gaps do not count as sizes.
+function captureClients(clients, workspace, monitors) {
   var key = workspaceKey(workspace)
   if (key === null) return null
   var windows = []
+  var area = null
   var list = clients instanceof Array ? clients : []
   for (var i = 0; i < list.length; i++) {
     var client = list[i]
     if (!client || workspaceKey(client.workspace) !== key || !client.at || !client.size) continue
+    if (area === null) area = tiledArea(monitors, client.monitor)
     windows.push({ class: client.class, x: client.at[0], y: client.at[1], w: client.size[0], h: client.size[1],
       address: client.address, grouped: client.grouped, hidden: client.hidden, floating: client.floating, mapped: client.mapped })
   }
-  return captureLayout(windows)
+  return captureLayout(windows, area)
 }
 
-// Group windows that share a band of the main axis: the columns of a columns
-// layout, the rows of a rows layout. Two windows belong together when their
-// extents overlap by more than half of the narrower one, which is loose enough
-// to survive gaps and borders and tight enough not to merge real neighbours.
-function bandGroups(items, startKey, sizeKey) {
-  var sorted = items.slice().sort(function(a, b) { return a[startKey] - b[startKey] })
-  var groups = []
-  for (var i = 0; i < sorted.length; i++) {
-    var item = sorted[i]
-    var placed = false
-    for (var g = 0; g < groups.length; g++) {
-      var band = groups[g]
-      var overlap = Math.min(band.end, item[startKey] + item[sizeKey]) -
-        Math.max(band.start, item[startKey])
-      if (overlap > Math.min(band.end - band.start, item[sizeKey]) / 2) {
-        band.start = Math.min(band.start, item[startKey])
-        band.end = Math.max(band.end, item[startKey] + item[sizeKey])
-        band.items.push(item)
-        placed = true
-        break
-      }
+// The part of a monitor that the bar and the docks leave free, in the units of
+// a window position. Hyprland reports the size of the screen before the scale
+// and before the rotation.
+function tiledArea(monitors, id) {
+  var list = monitors instanceof Array ? monitors : []
+  for (var i = 0; i < list.length; i++) {
+    var monitor = list[i]
+    if (!monitor || monitor.id !== id) continue
+    var turned = Number(monitor.transform) % 2 === 1
+    var scale = Number(monitor.scale) > 0 ? Number(monitor.scale) : 1
+    var taken = monitor.reserved instanceof Array ? monitor.reserved : [0, 0, 0, 0]
+    var area = {
+      x: Number(monitor.x) + Number(taken[0]), y: Number(monitor.y) + Number(taken[1]),
+      w: Number(turned ? monitor.height : monitor.width) / scale - Number(taken[0]) - Number(taken[2]),
+      h: Number(turned ? monitor.width : monitor.height) / scale - Number(taken[1]) - Number(taken[3])
     }
-    if (!placed) {
-      groups.push({
-        start: item[startKey],
-        end: item[startKey] + item[sizeKey],
-        items: [item]
-      })
-    }
+    return isFiniteNumber(area.x) && isFiniteNumber(area.y) && area.w > 0 && area.h > 0 ? area : null
   }
-  groups.sort(function(a, b) { return a.start - b.start })
-  return groups
+  return null
+}
+
+// How far a captured divider can be from a round size and still mean it.
+var CAPTURE_TOLERANCE = 1
+
+// Sizes that are nearly equal are equal, and a divider close to a round size is
+// at that size. `edges` are shares from 0 to 100.
+function roundedEdges(edges) {
+  var count = edges.length - 1
+  var even = edges.every(function(edge, index) {
+    return Math.abs(edge - index * 100 / count) <= CAPTURE_TOLERANCE
+  })
+  return edges.map(function(edge, index) {
+    if (even) return index * 100 / count
+    var snapped = snapPosition(edge, true, CAPTURE_TOLERANCE)
+    // A window has whole pixels, so 55 percent comes back as 54.93.
+    return snapped === edge && Math.abs(edge - Math.round(edge)) < 0.15 ? Math.round(edge) : snapped
+  })
+}
+
+// The groups of boxes that straight lines separate along one axis, from start to
+// end. Each group has its share of the region and a region of its own. A line
+// may run through the edge of a box, because two splits that a person made by
+// hand are not on the same pixel.
+function cutBoxes(items, region, along) {
+  var start = along
+  var size = along === "x" ? "w" : "h"
+  var slack = region[size] / 100
+  var groups = []
+  items.slice().sort(function(a, b) { return a[start] - b[start] }).forEach(function(item) {
+    var last = groups[groups.length - 1]
+    var end = item[start] + item[size]
+    if (last && item[start] < last.end - slack) {
+      last.items.push(item)
+      last.end = Math.max(last.end, end)
+    } else {
+      groups.push({ items: [item], start: item[start], end: end })
+    }
+  })
+
+  // The gap between two windows belongs to both of them.
+  var edges = [region[start]]
+  for (var i = 1; i < groups.length; i++) edges.push((groups[i - 1].end + groups[i].start) / 2)
+  edges.push(region[start] + region[size])
+  var shares = roundedEdges(edges.map(function(edge) { return (edge - region[start]) / region[size] * 100 }))
+
+  return groups.map(function(group, index) {
+    var own = { x: region.x, y: region.y, w: region.w, h: region.h }
+    own[start] = edges[index]
+    own[size] = edges[index + 1] - edges[index]
+    return { items: group.items, weight: shares[index + 1] - shares[index], region: own }
+  })
+}
+
+// The windows as slots of parts of pieces, cut in one direction. `order` holds
+// the windows from the first place to the last in reading order.
+function cutShape(items, region, orientation) {
+  var main = orientation === "columns" ? "x" : "y"
+  var cross = orientation === "columns" ? "y" : "x"
+  var shape = { orientation: orientation, weights: [], cells: [], order: [] }
+  cutBoxes(items, region, main).forEach(function(slot) {
+    shape.weights.push(slot.weight)
+    shape.cells.push(cutBoxes(slot.items, slot.region, cross).map(function(part) {
+      var edges = [0]
+      cutBoxes(part.items, part.region, main).forEach(function(piece) {
+        // A layout has no fourth level. The windows in one more cut stand next
+        // to each other, and each of them keeps its area.
+        var area = piece.items.reduce(function(sum, item) { return sum + item.w * item.h }, 0)
+        piece.items.slice().sort(function(a, b) {
+          return a[main] - b[main] || a[cross] - b[cross]
+        }).forEach(function(item) {
+          edges.push(edges[edges.length - 1] + piece.weight * item.w * item.h / area)
+          shape.order.push(item)
+        })
+      })
+      if (edges.length === 2) return part.weight
+      var ends = roundedEdges(edges)
+      return { weight: part.weight, parts: ends.slice(1).map(function(end, index) { return end - ends[index] }) }
+    }))
+  })
+  return shape
+}
+
+// How far the windows are from the places of a layout, as a sum of shares of the
+// screen. `order` names the window of each place in reading order.
+function captureError(layout, order, region) {
+  var rects = slotRects(layout, order.length)
+  var numbers = placeNumbers(layout)
+  var sum = 0
+  order.forEach(function(item, index) {
+    var rect = rects[numbers[index] - 1]
+    if (!rect) {
+      sum += 4
+      return
+    }
+    sum += Math.abs(rect.x - (item.x - region.x) / region.w) + Math.abs(rect.y - (item.y - region.y) / region.h) +
+      Math.abs(rect.w - item.w / region.w) + Math.abs(rect.h - item.h / region.h)
+  })
+  return sum
 }
 
 // Read a workspace back into a layout: the shape the windows are already in,
 // plus a pin for every app saying which place it was in.
 //
-// Approximate by construction — an arbitrary arrangement is not always a row
-// of columns — but the arrangements people build by hand almost always are,
-// and an approximation you can then drag is worth more than a refusal.
+// The columns and rows that people build by hand come back as they are, up to
+// three cuts deep. Everything else is an approximation, and one that you can
+// drag is worth more than a refusal.
 //
-// `windows` are `{ class, x, y, w, h }` in any consistent unit; the bounding
-// box of the set is taken as the screen, which drops the outer gap for free.
-function captureLayout(windows) {
+// `windows` are `{ class, x, y, w, h }` in any consistent unit. `area` is the
+// part of the screen that they share. Without it, or when the windows leave a
+// side of it free, the box around them counts as the screen.
+function captureLayout(windows, area) {
   var items = []
   var list = tiledTargets(windows)
   var appearances = {}
@@ -2771,7 +3394,7 @@ function captureLayout(windows) {
     var raw = target.window
     if (!raw) continue
     var box = {
-      match: normalizeAppMatch(raw.class),
+      match: normalizeAppMatch(raw.class), address: String(raw.address || ""),
       x: Number(raw.x), y: Number(raw.y), w: Number(raw.w), h: Number(raw.h)
     }
     if (box.match === null) continue
@@ -2790,70 +3413,42 @@ function captureLayout(windows) {
   }
   if (items.length === 0) return null
 
-  var columns = bandGroups(items, "x", "w")
-  var rows = bandGroups(items, "y", "h")
-  // Whichever axis the windows are actually divided along. A tie — one window,
-  // or a grid — reads as columns, which is how the rest of the plugin defaults.
-  var byColumns = columns.length >= rows.length
-  var bands = byColumns ? columns : rows
-  var startKey = byColumns ? "x" : "y"
-  var sizeKey = byColumns ? "w" : "h"
-  var crossStart = byColumns ? "y" : "x"
-  var crossSize = byColumns ? "h" : "w"
+  // A layout has a limited number of places. The largest windows get them.
+  if (items.length > MAX_SLOTS) {
+    items = items.slice().sort(function(a, b) { return b.w * b.h - a.w * a.h }).slice(0, MAX_SLOTS)
+  }
 
-  var span = 0
-  for (i = 0; i < bands.length; i++) span += bands[i].end - bands[i].start
-  if (span <= 0) return null
-
-  var weights = []
-  var cells = []
-  var order = []
-  for (i = 0; i < bands.length; i++) {
-    var band = bands[i]
-    weights.push((band.end - band.start) / span * 100)
-    var members = band.items.slice().sort(function(a, b) { return a[crossStart] - b[crossStart] })
-    var extent = 0
-    for (j = 0; j < members.length; j++) extent += members[j][crossSize]
-    var parts = []
-    for (j = 0; j < members.length; j++) {
-      parts.push(extent > 0 ? members[j][crossSize] / extent * 100 : 100)
-      order.push({ slot: i, part: j, apps: members[j].apps })
+  var region = captureRegion(items, area)
+  var best = null
+  var shapes = [cutShape(items, region, "columns"), cutShape(items, region, "rows")]
+  for (i = 0; i < shapes.length; i++) {
+    var layout = normalizeLayout({
+      id: "captured",
+      name: "Captured",
+      orientation: shapes[i].orientation,
+      weights: shapes[i].weights,
+      cells: shapes[i].cells,
+      // The shape was read off a full workspace: it should stay that shape when
+      // a window closes rather than reflowing into something else.
+      underfill: "hold"
+    })
+    // Both directions can say the same. Then the one with more slots reads
+    // better, and columns come first, as in the rest of the plugin.
+    var error = captureError(layout, shapes[i].order, region) - layout.weights.length / 1000
+    if (best === null || error < best.error - 0.0001) {
+      best = { layout: layout, order: shapes[i].order, error: error }
     }
-    cells.push(parts)
   }
 
-  var layout = normalizeLayout({
-    id: "captured",
-    name: "Captured",
-    orientation: byColumns ? "columns" : "rows",
-    weights: weights,
-    cells: cells,
-    // The shape was read off a full workspace: it should stay that shape when
-    // a window closes rather than reflowing into something else.
-    underfill: "hold"
-  })
-
-  // Which numbered place each window ended up in. The canvas numbers places in
-  // fill order, so walk the drawn rects and count the parts of each slot as
-  // they come.
-  var positions = rectSlotPositions(layout, totalCells(layout.cells))
-  var seen = {}
-  var placeOf = {}
-  for (i = 0; i < positions.length; i++) {
-    var slot = positions[i]
-    var part = seen[slot] === undefined ? 0 : seen[slot]
-    seen[slot] = part + 1
-    placeOf[slot + ":" + part] = i + 1
-  }
-
+  var numbers = placeNumbers(best.layout)
   var pins = {}
-  for (i = 0; i < order.length; i++) {
-    var place = placeOf[order[i].slot + ":" + order[i].part]
-    if (place === undefined) continue
-    for (j = 0; j < order[i].apps.length; j++) {
-      var key = order[i].apps[j]
+  var windowsByPlace = []
+  for (i = 0; i < best.order.length && i < numbers.length; i++) {
+    windowsByPlace[numbers[i] - 1] = best.order[i].address
+    for (j = 0; j < best.order[i].apps.length; j++) {
+      var key = best.order[i].apps[j]
       if (!pins[key]) pins[key] = []
-      if (pins[key].indexOf(place) === -1) pins[key].push(place)
+      if (pins[key].indexOf(numbers[i]) === -1) pins[key].push(numbers[i])
     }
   }
   for (var match in pins) pins[match].sort(function(a, b) { return a - b })
@@ -2861,7 +3456,24 @@ function captureLayout(windows) {
   for (var app in groups) {
     if (appearances[app] !== 1 || !pins[app]) delete groups[app]
   }
-  return { layout: layout, pins: pins, groups: groups }
+  return { layout: best.layout, pins: pins, groups: groups, windows: windowsByPlace }
+}
+
+// The box that the windows divide between them. A side that is close to the edge
+// of the tiled area is that edge: only the outer gap is between the two.
+function captureRegion(items, area) {
+  var left = Math.min.apply(null, items.map(function(item) { return item.x }))
+  var top = Math.min.apply(null, items.map(function(item) { return item.y }))
+  var right = Math.max.apply(null, items.map(function(item) { return item.x + item.w }))
+  var bottom = Math.max.apply(null, items.map(function(item) { return item.y + item.h }))
+  if (area) {
+    var near = 0.06
+    if (Math.abs(left - area.x) < area.w * near) left = area.x
+    if (Math.abs(top - area.y) < area.h * near) top = area.y
+    if (Math.abs(area.x + area.w - right) < area.w * near) right = area.x + area.w
+    if (Math.abs(area.y + area.h - bottom) < area.h * near) bottom = area.y + area.h
+  }
+  return { x: left, y: top, w: right - left, h: bottom - top }
 }
 
 // --------------------------------------------------------------------- lua
@@ -2894,6 +3506,24 @@ function luaNumber(value) {
 //
 // `wsl_rects` is a line-for-line port of slotRects(); tests/model.test.js runs
 // this through the `lua` interpreter and diffs it against the JS.
+// The Lua form of normalizeWorkspaceKey for a live workspace. A field that the
+// running Hyprland does not have can raise an error, so each read is protected.
+var LUA_WORKSPACE_KEY = [
+  'local function workspace_key(workspace)',
+  '  if not workspace then return nil end',
+  '  local function read(field)',
+  '    local ok, value = pcall(function() return workspace[field] end)',
+  '    if ok then return value end',
+  '  end',
+  '  if read("special") then return nil end',
+  '  local id = tonumber(read("id"))',
+  '  if id and id >= 0 then return tostring(id) end',
+  '  local name = read("addressable_name") or read("name")',
+  '  if name and name ~= "" then return "name:" .. tostring(name) end',
+  '  return nil',
+  'end'
+].join("\n")
+
 var LUA_RUNTIME = [
   'local W = _G.__omarchy_wsl',
   'if not W then W = { registered = {}, rules = {} }; _G.__omarchy_wsl = W end',
@@ -2909,21 +3539,9 @@ var LUA_RUNTIME = [
   'W.slots = {}',
   'W.groups = {}',
   '',
-  '-- Named workspaces have negative ids in Hyprland. Convert the live object',
-  '-- back to the same selector key used by generated W.set_slot calls.',
-  'local function workspace_key(workspace)',
-  '  if not workspace then return nil end',
-  '  local ok_special, special = pcall(function() return workspace.special end)',
-  '  if ok_special and special then return nil end',
-  '  local ok_id, id = pcall(function() return workspace.id end)',
-  '  local ok_name, name = pcall(function() return workspace.name end)',
-  '  if ok_id and id and tonumber(id) and tonumber(id) < 0 and ok_name and name and name ~= "" then',
-  '    return "name:" .. tostring(name)',
-  '  end',
-  '  if ok_id and id then return tostring(id) end',
-  '  if ok_name and name and name ~= "" then return "name:" .. tostring(name) end',
-  '  return nil',
-  'end',
+  '-- The selector of a live workspace, in the form that the W.set_slot calls',
+  '-- below use. A named workspace has a negative id, or none since Hyprland 0.57.',
+  LUA_WORKSPACE_KEY,
   '',
   '-- Disable the old follow hook during a live upgrade.',
   'W.follow_window = function() end',
@@ -3055,59 +3673,53 @@ var LUA_RUNTIME = [
   '  return rects',
   'end',
   '',
-  '-- Widest slot first, so the first window lands in the main area rather than',
-  '-- in a sliver at the edge. Ties keep positional order. table.sort is not',
-  '-- stable in Lua, hence the explicit index tiebreak.',
-  'local function fill_order(weights)',
-  '  local index = {}',
-  '  for i = 1, #weights do index[i] = i end',
-  '  table.sort(index, function(a, b)',
-  '    if weights[a] ~= weights[b] then return weights[a] > weights[b] end',
-  '    return a < b',
-  '  end)',
-  '  return index',
-  'end',
-  '',
+  '-- `spec.numbers` has the number of each place in reading order. A window that',
+  '-- arrives when all places are taken gets the next number, so the windows that',
+  '-- are open stay where they are.',
   'local function ratio_rects(spec, n)',
   '  local weights = spec.weights',
   '  local counts = spec.cells',
   '  local k = #weights',
-  '  local primary, subs = {}, {}',
   '  local base = 0',
   '  for i = 1, k do',
   '    for j = 1, #counts[i] do base = base + part_pieces(counts[i][j]) end',
   '  end',
   '  -- A layout with a split slot was drawn in two dimensions and holds: there',
   '  -- is no sensible way to grow one of its halves into the missing window.',
-  '  local split = base > k',
+  '  local rescale = n < base and spec.underfill == "rescale" and base == k',
   '',
-  '  if n <= base and (spec.underfill == "hold" or split) then',
-  '    for i = 1, k do primary[i] = weights[i]; subs[i] = counts[i] end',
-  '  elseif n <= base then',
-  '    local chosen = {}',
-  '    local priority = fill_order(weights)',
-  '    for i = 1, n do chosen[i] = priority[i] end',
-  '    table.sort(chosen)',
-  '    for i = 1, n do primary[i] = weights[chosen[i]]; subs[i] = { 100 } end',
-  '  elseif spec.overflow == "extend" then',
-  '    for i = 1, k do primary[i] = weights[i]; subs[i] = counts[i] end',
-  '    local grown = base',
-  '    while grown < n do',
+  '  local primary, subs, labels = {}, {}, {}',
+  '  local seen = 0',
+  '  for i = 1, k do',
+  '    local own = {}',
+  '    for j = 1, #counts[i] do',
+  '      for _ = 1, part_pieces(counts[i][j]) do',
+  '        seen = seen + 1',
+  '        own[#own + 1] = spec.numbers[seen]',
+  '      end',
+  '    end',
+  '    if not rescale or own[1] <= n then',
+  '      primary[#primary + 1] = weights[i]',
+  '      subs[#subs + 1] = counts[i]',
+  '      labels[#labels + 1] = own',
+  '    end',
+  '  end',
+  '',
+  '  if spec.overflow == "extend" then',
+  '    for number = base + 1, n do',
   '      primary[#primary + 1] = weights[k]',
   '      subs[#subs + 1] = { 100 }',
-  '      grown = grown + 1',
+  '      labels[#labels + 1] = { number }',
   '    end',
-  '  else',
-  '    for i = 1, k do primary[i] = weights[i]; subs[i] = counts[i] end',
+  '  elseif n > base then',
   '    local at = (spec.overflow == "first") and 1 or k',
-  '    local held = 0',
-  '    for i = 1, #subs[at] do held = held + part_pieces(subs[at][i]) end',
-  '    subs[at] = even_cell(held + n - base)',
+  '    for number = base + 1, n do labels[at][#labels[at] + 1] = number end',
+  '    subs[at] = even_cell(#labels[at])',
   '  end',
   '',
   '  primary = normalize(primary)',
   '',
-  '  local cells, cell_slot = {}, {}',
+  '  local rects = {}',
   '  local offset = 0',
   '  for slot = 1, #primary do',
   '    local size = primary[slot] / 100',
@@ -3117,6 +3729,7 @@ var LUA_RUNTIME = [
   '    for s = 1, #list do weights_of[s] = part_weight(list[s]) end',
   '    local parts = normalize(weights_of)',
   '    local crossed = 0',
+  '    local at = 0',
   '    for s = 1, #parts do',
   '      local sub_size = parts[s] / 100',
   '      if s == #parts then sub_size = 1 - crossed end',
@@ -3128,36 +3741,22 @@ var LUA_RUNTIME = [
   '        for q = 1, #inner do',
   '          local inner_size = size * inner[q] / 100',
   '          if q == #inner then inner_size = size - run end',
-  '          cells[#cells + 1] = orient(spec.orientation, offset + run, inner_size, crossed, sub_size)',
-  '          cell_slot[#cell_slot + 1] = slot',
+  '          at = at + 1',
+  '          rects[labels[slot][at]] = orient(spec.orientation, offset + run, inner_size, crossed, sub_size)',
   '          run = run + inner_size',
   '        end',
   '      else',
-  '        cells[#cells + 1] = orient(spec.orientation, offset, size, crossed, sub_size)',
-  '        cell_slot[#cell_slot + 1] = slot',
+  '        at = at + 1',
+  '        rects[labels[slot][at]] = orient(spec.orientation, offset, size, crossed, sub_size)',
   '      end',
   '      crossed = crossed + sub_size',
   '    end',
   '    offset = offset + size',
   '  end',
   '',
-  '  local order',
-  '  if spec.fill == "order" then',
-  '    order = {}',
-  '    for i = 1, #primary do order[i] = i end',
-  '  else',
-  '    order = fill_order(primary)',
-  '  end',
-  '',
-  '  local rects = {}',
-  '  for i = 1, #order do',
-  '    for c = 1, #cells do',
-  '      if cell_slot[c] == order[i] then rects[#rects + 1] = cells[c] end',
-  '    end',
-  '  end',
-  '  -- Under "hold" there are more cells than windows; the surplus are the',
-  '  -- empty slots, and they are last because the list is in fill order.',
-  '  while #rects > n do table.remove(rects) end',
+  '  -- Under "hold" there are more places than windows, and the empty ones have',
+  '  -- the last numbers.',
+  '  for number = n + 1, base do rects[number] = nil end',
   '  return rects',
   'end',
   '',
@@ -3167,10 +3766,10 @@ var LUA_RUNTIME = [
   '  return ratio_rects(spec, n)',
   'end',
   '',
-  '-- Which rect each window takes. W.rects hands them back in fill order —',
-  '-- the same order the canvas numbers its slots — so a targeted class is',
-  '-- simply an index into that list, and everyone else keeps the order',
-  '-- Hyprland handed them in, filling whatever is left.',
+  '-- Which rect each window takes. W.rects hands them back by number, the one',
+  '-- that the canvas shows, so a targeted class is simply an index into that',
+  '-- list, and everyone else keeps the order Hyprland handed them in, filling',
+  '-- whatever is left.',
   '--',
   '-- A class holds a *list* of slots, so a second window of the same app takes',
   '-- the next place on its list rather than fighting the first for one.',
@@ -3213,6 +3812,47 @@ var LUA_RUNTIME = [
   '  return out',
   'end',
   '',
+  '-- Which window is in which place, per workspace, for a swap from the canvas.',
+  'function W.remember(targets, pick)',
+  '  pcall(function()',
+  '    local ws = workspace_key(targets[1].window.workspace)',
+  '    if not ws then return end',
+  '    W.windows = W.windows or {}',
+  '    W.windows[ws] = {}',
+  '    for i = 1, #targets do',
+  '      local win = targets[i].window',
+  '      if win then W.windows[ws][pick[i]] = win.address end',
+  '    end',
+  '  end)',
+  'end',
+  '',
+  'function W.trade(a, b)',
+  '  pcall(function()',
+  '    hl.dispatch(hl.dsp.window.swap({ window = "address:" .. a, target = "address:" .. b }))',
+  '  end)',
+  'end',
+  '',
+  'function W.swap_windows(ws, a, b)',
+  '  local here = W.windows and W.windows[ws]',
+  '  if here and here[a] and here[b] then W.trade(here[a], here[b]) end',
+  'end',
+  '',
+  '-- Put each window in the place that it had before a capture. The pins cannot do',
+  '-- that for two windows of one app. `seats` lists the addresses by place.',
+  'function W.arrange(ws, seats)',
+  '  local now = {}',
+  '  for place, address in pairs(W.windows and W.windows[ws] or {}) do now[place] = address end',
+  '  for place = 1, #seats do',
+  '    for other, address in pairs(now) do',
+  '      if address == seats[place] and other ~= place and now[place] then',
+  '        W.trade(now[place], address)',
+  '        now[place], now[other] = address, now[place]',
+  '        break',
+  '      end',
+  '    end',
+  '  end',
+  'end',
+  '',
   '-- Convert fractions to pixels by rounding the *edges*, not the sizes, so',
   '-- neighbouring windows always share an exact boundary and no seam of dead',
   '-- pixels opens up between them.',
@@ -3224,6 +3864,7 @@ var LUA_RUNTIME = [
   '  local a = ctx.area',
   '  local rects = W.rects(spec, n)',
   '  local pick = W.assign(ctx.targets, n)',
+  '  W.remember(ctx.targets, pick)',
   '  for i = 1, n do',
   '    local r = rects[pick[i]]',
   '    if r then',
@@ -3265,35 +3906,72 @@ var LUA_RUNTIME = [
   '  W.seen = {}',
   'end',
   '',
+  '-- What a workspace had before this file claimed it, for the day it lets go.',
+  '-- Without a layout to read, that is the one Hyprland gives a workspace with no',
+  '-- rule. Omarchy keeps its default for new workspaces there too.',
+  'local function layout_before(ws, live)',
+  '  local saved = live and live.id and W.originals[live.id] or nil',
+  '  if saved and saved.workspace == live then return saved.layout end',
+  '  if W.owned[ws] then return W.owned[ws].previous end',
+  '  local current = live and live.tiled_layout or ""',
+  '  if current ~= "" and current:sub(1, 16) ~= ' + luaString("lua:" + LAYOUT_PREFIX) + ' then return current end',
+  '  local ok, default = pcall(function() return hl.get_config("general.layout") end)',
+  '  return ok and default or "dwindle"',
+  'end',
+  '',
+  '-- Omarchy can float a whole workspace, with Super+L or as the default for all',
+  '-- of them. No layout shows on such a workspace. Omarchy keeps the mode in a',
+  '-- file, so this reads the same files that Omarchy reads.',
+  'local function omarchy_floats(ws)',
+  '  local state = os.getenv("XDG_STATE_HOME") or (os.getenv("HOME") or "") .. "/.local/state"',
+  '  local function read(name, key)',
+  '    local file = io.open(state .. "/omarchy/workspace-layouts/" .. name .. ".lua", "r")',
+  '    if not file then return nil end',
+  '    local text = file:read("a") or ""',
+  '    file:close()',
+  '    return text:match(key .. \' = "([%a:_-]+)"\')',
+  '  end',
+  '  return (read(ws, "mode") or read("default", "default")) == "floating"',
+  'end',
+  '',
+  'local function end_floating(ws)',
+  '  if W.owned[ws] or not ws:match("^%d+$") then return end',
+  '  if type(o) ~= "table" or type(o.workspace_mode) ~= "function" then return end',
+  '  if omarchy_floats(ws) then pcall(o.workspace_mode, { workspace = ws, mode = "dwindle" }) end',
+  'end',
+  '',
   'function W.set_workspace(ws, layout)',
   '  W.seen = W.seen or {}',
   '  W.seen[ws] = true',
-  '  if ws:sub(1, 5) == "name:" then',
-  '    local live = live_workspace(ws)',
-  '    local saved = live and live.id and W.originals[live.id] or nil',
-  '    local old = W.owned[ws]',
-  '    local original = saved and saved.workspace == live and saved.layout',
-  '      or (old and old.previous) or (live and live.tiled_layout)',
-  '    if not original then',
-  '      local ok, fallback = pcall(function() return hl.get_config("general.layout") end)',
-  '      original = ok and fallback or "dwindle"',
-  '    end',
-  '    W.owned[ws] = { layout = layout, previous = original, workspace = live }',
-  '    if live and live.id then W.originals[live.id] = { workspace = live, layout = original } end',
+  '  end_floating(ws)',
+  '  local live = live_workspace(ws)',
+  '  local previous = layout_before(ws, live)',
+  '  W.owned[ws] = { layout = layout, previous = previous, workspace = live }',
+  '  -- Older Hyprland releases keep the id of a named workspace through a rename.',
+  '  if live and live.id and ws:sub(1, 5) == "name:" then',
+  '    W.originals[live.id] = { workspace = live, layout = previous }',
   '  end',
   '  W.rules[ws] = hl.workspace_rule({ workspace = ws, layout = layout })',
   'end',
   '',
+  '-- Let go of a workspace. A rule keeps its layout until another one replaces it,',
+  '-- so the old layout goes back in by name. A layout that somebody else set in the',
+  '-- meantime stays.',
+  'function W.let_go(ws)',
+  '  local owned = W.owned[ws]',
+  '  if not owned then return end',
+  '  local live = live_workspace(ws)',
+  '  if not live or live.tiled_layout == owned.layout then',
+  '    hl.workspace_rule({ workspace = ws, layout = owned.previous })',
+  '  end',
+  '  W.owned[ws] = nil',
+  '  W.rules[ws] = nil',
+  'end',
+  '',
+  '-- Let go of each workspace that is no longer in the list.',
   'function W.finish_workspaces()',
-  '  for ws, owned in pairs(W.owned) do',
-  '    if not W.seen[ws] then',
-  '      local live = live_workspace(ws)',
-  '      if not live or live.tiled_layout == owned.layout then',
-  '        hl.workspace_rule({ workspace = ws, layout = owned.previous })',
-  '      end',
-  '      W.owned[ws] = nil',
-  '      W.rules[ws] = nil',
-  '    end',
+  '  for ws in pairs(W.owned) do',
+  '    if not W.seen[ws] then W.let_go(ws) end',
   '  end',
   '  for id, original in pairs(W.originals) do',
   '    local claimed = false',
@@ -3370,9 +4048,9 @@ function layoutSpecLua(layout) {
     "kind = " + luaString(spec.kind) + ", " +
     "orientation = " + luaString(spec.orientation) + ", " +
     "overflow = " + luaString(spec.overflow) + ", " +
-    "fill = " + luaString(spec.fill) + ", " +
     "underfill = " + luaString(spec.underfill) + ", " +
     "grid_columns = " + luaNumber(spec.gridColumns) + ", " +
+    "numbers = { " + placeNumbers(spec).join(", ") + " }, " +
     "cells = { " + cells.join(", ") + " }, " +
     "weights = { " + weights.join(", ") + " } }"
 }
@@ -3516,6 +4194,33 @@ function livePreviewLua(layout) {
   ].join("\n")
 }
 
+// The windows in 2 places of a workspace trade places. The Lua side knows which
+// window is where.
+function swapWindowsLua(workspaceId, from, to) {
+  var key = normalizeWorkspaceKey(workspaceId)
+  var a = Math.round(Number(from))
+  var b = Math.round(Number(to))
+  if (key === null || !(a > 0) || !(b > 0) || a === b) return ""
+  return "local W = _G.__omarchy_wsl\nif W and W.swap_windows then W.swap_windows(" +
+    luaString(key) + ", " + a + ", " + b + ") end"
+}
+
+// After a capture: which window is in which place, by address. A window that is
+// already there does not move.
+function arrangeWindowsLua(workspaceId, addresses) {
+  var key = normalizeWorkspaceKey(workspaceId)
+  var list = addresses instanceof Array ? addresses : []
+  var seats = []
+  for (var i = 0; i < list.length; i++) {
+    var address = String(list[i] || "").toLowerCase()
+    if (!/^0x[0-9a-f]+$/.test(address)) return ""
+    seats.push(luaString(address))
+  }
+  if (key === null || seats.length < 2) return ""
+  return "local W = _G.__omarchy_wsl\nif W and W.arrange then W.arrange(" +
+    luaString(key) + ", { " + seats.join(", ") + " }) end"
+}
+
 // A window rule only fires when a window opens, so pinning an app that is
 // already running would otherwise do nothing until you closed and reopened it.
 // This is the one-shot catch-up, run when a pin is created and never on a
@@ -3559,10 +4264,10 @@ function ungroupAppLua(match, workspaceId) {
   var classes = slotKeys(match)
   if (target === null || classes.length !== 1) return ""
   return [
+    LUA_WORKSPACE_KEY,
     "local seen = {}",
     "for _, win in ipairs(hl.get_windows({ class = " + luaString(classes[0]) + " })) do",
-    "  local ws = win.workspace",
-    "  local key = ws and (ws.id < 0 and ('name:' .. ws.name) or tostring(ws.id))",
+    "  local key = workspace_key(win.workspace)",
     "  local group = win.group",
     "  if key == " + luaString(target) + " and group then",
     "    local mixed, done = false, false",
@@ -3691,7 +4396,8 @@ function swapWorkspacesLua(a, b) {
     "end",
     "if first and second then",
     "  local used = {}",
-    "  for _, ws in pairs(hl.get_workspaces()) do used[ws.id] = true end",
+    // A named workspace has no id since Hyprland 0.57, and nil is no table key.
+    "  for _, ws in pairs(hl.get_workspaces()) do if ws.id then used[ws.id] = true end end",
     "  local spare = 2147483647",
     "  while used[spare] do spare = spare - 1 end",
     "  local first_layout, second_layout = first.tiled_layout, second.tiled_layout",
@@ -3711,6 +4417,13 @@ function swapWorkspacesLua(a, b) {
     "if (first and hl.get_workspace(" + to + ") ~= first)",
     "    or (second and hl.get_workspace(" + from + ") ~= second) then",
     '  error("' + pair + ' did not swap", 0)',
+    "end",
+    // What the runtime knows by number trades places too. A reset can come
+    // before the next sync, and it has to find the claim.
+    "local W = _G.__omarchy_wsl or {}",
+    'for _, name in ipairs({ "owned", "slots", "windows" }) do',
+    "  local list = W[name]",
+    '  if list then list["' + from + '"], list["' + to + '"] = list["' + to + '"], list["' + from + '"] end',
     "end"
   ].join("\n")
 }
@@ -3720,7 +4433,7 @@ function swapWorkspacesLua(a, b) {
 // One line about a workspace, for `workspace-layout status`. Written for a
 // terminal: what it is tiling with, which profile decided that, and what is
 // pinned there.
-function statusLine(config, workspaceId, monitorName) {
+function statusLine(config, workspaceId, monitorName, shownNames) {
   var key = normalizeWorkspaceKey(workspaceId)
   if (key === null) return "workspace " + workspaceId + " is out of range"
   var profile = activeProfile(config)
@@ -3729,13 +4442,12 @@ function statusLine(config, workspaceId, monitorName) {
   var monitor = normalizeMonitorName(monitorName)
   var managed = isWorkspaceManaged(config, key, monitorName)
 
-  var source = "profile default"
-  if (profile.assignments[key]) source = "workspace"
-  else if (monitor !== null && profile.monitors[monitor]) source = "monitor " + monitor
+  var source = { workspace: "workspace", monitor: "monitor " + monitor, all: "profile default" }[
+    layoutSource(config, key, monitorName)]
 
-  var parts = ["workspace " + workspaceLabel(key)]
-  parts.push(managed ? (layout ? layout.name + " (" + describeLayout(layout) + ")" : "Hyprland " + id) : "Hyprland layout")
-  parts.push("from " + (managed ? source : "Hyprland"))
+  var parts = ["workspace " + ((shownNames && shownNames[key]) || workspaceLabel(key))]
+  parts.push(managed ? (layout ? layout.name + " (" + describeLayout(layout) + ")" : "Hyprland " + id) : "Omarchy layout")
+  parts.push("from " + (managed ? source : "Omarchy"))
   parts.push("profile " + profile.name)
 
   var pins = pinsForWorkspace(config, key)
@@ -3764,7 +4476,10 @@ function statusLine(config, workspaceId, monitorName) {
 // The whole picture as data, for `workspace-layout json`. Everything a script
 // could want to read without parsing the config file itself — including how
 // each workspace currently resolves, which the file does not say.
-function stateJson(config, workspaceMonitors, liveWorkspaceIds, monitorBlocks) {
+//
+// `catalog` adds what opens each pinned app here and now: `command`, `app`,
+// `review` or `none`.
+function stateJson(config, workspaceMonitors, liveWorkspaceIds, monitorBlocks, catalog) {
   var normalized = normalizeConfig(config)
   var profile = activeProfile(normalized)
   var screens = mergeMonitorBlockOwners(workspaceMonitors, monitorBlocks)
@@ -3780,7 +4495,7 @@ function stateJson(config, workspaceMonitors, liveWorkspaceIds, monitorBlocks) {
       workspace: normalizeWorkspaceId(ids[i]) === null ? ids[i] : Number(ids[i]),
       monitor: screens[ids[i]] || "",
       layout: id,
-      name: layout ? layout.name : (id || "Hyprland"),
+      name: layout ? layout.name : (id || "Omarchy"),
       managed: managed,
       builtin: !managed || isBuiltin(id),
       places: layout ? totalCells(layout.cells) : 0,
@@ -3798,6 +4513,7 @@ function stateJson(config, workspaceMonitors, liveWorkspaceIds, monitorBlocks) {
       orientation: each.orientation,
       weights: each.weights,
       cells: each.cells,
+      numbers: each.kind === "grid" ? [] : placeNumbers(each),
       places: totalCells(each.cells),
       catches: catchEntries(normalized, each.id)
     })
@@ -3806,6 +4522,12 @@ function stateJson(config, workspaceMonitors, liveWorkspaceIds, monitorBlocks) {
   var names = []
   for (i = 0; i < normalized.profiles.length; i++) names.push(normalized.profiles[i].name)
 
+  var pins = pinEntries(normalized)
+  if (catalog) {
+    var index = catalogIndex(catalog)
+    for (i = 0; i < pins.length; i++) pins[i].launcher = pinLauncher(pins[i], index).kind
+  }
+
   return {
     profile: profile.name,
     profiles: names,
@@ -3813,7 +4535,7 @@ function stateJson(config, workspaceMonitors, liveWorkspaceIds, monitorBlocks) {
     monitors: profile.monitors,
     workspaces: workspaces,
     layouts: layouts,
-    pins: pinEntries(normalized)
+    pins: pins
   }
 }
 
@@ -3846,6 +4568,8 @@ function contentToken(text) {
   return ("00000000" + hex).slice(-8)
 }
 
+var CONFIG_CHANGED = "The layout config changed. Retry the operation."
+
 function guardConfigLua(lua, path, token) {
   if (!token) return lua
   return [
@@ -3859,7 +4583,7 @@ function guardConfigLua(lua, path, token) {
     "  for i = 1, #text do hash = ((hash ~ text:byte(i)) * 16777619) & 0xffffffff end",
     "  actual = string.format('%08x', hash)",
     "end",
-    "if actual ~= expected then error('The layout config changed. Retry the operation.', 0) end",
+    "if actual ~= expected then error(" + luaString(CONFIG_CHANGED) + ", 0) end",
     lua
   ].join("\n")
 }
@@ -3933,6 +4657,34 @@ if (typeof module !== "undefined") {
     SNAP_POINTS: SNAP_POINTS,
     LUA_RUNTIME: LUA_RUNTIME,
     BUILTIN_LAYOUTS: BUILTIN_LAYOUTS,
+    UNMANAGED: UNMANAGED,
+    isReservedLayout: isReservedLayout,
+    releaseWorkspace: releaseWorkspace,
+    releasedWorkspaces: releasedWorkspaces,
+    letGoLua: letGoLua,
+    claimLayout: claimLayout,
+    layoutLibrary: layoutLibrary,
+    layoutSource: layoutSource,
+    inheritsLayout: inheritsLayout,
+    overruledChoices: overruledChoices,
+    stripBoxes: stripBoxes,
+    movedCursor: movedCursor,
+    shapeEven: shapeEven,
+    placeNumbers: placeNumbers,
+    resizedShape: resizedShape,
+    splitPlace: splitPlace,
+    mergePlaces: mergePlaces,
+    removePlace: removePlace,
+    movePlace: movePlace,
+    steppedShape: steppedShape,
+    swappedNumbers: swappedNumbers,
+    placeActions: placeActions,
+    applyShape: applyShape,
+    changesShape: changesShape,
+    staleOmarchyToggles: staleOmarchyToggles,
+    followLiveLayouts: followLiveLayouts,
+    omarchyToggleScanArgs: omarchyToggleScanArgs,
+    CONFIG_CHANGED: CONFIG_CHANGED,
     normalizeWeights: normalizeWeights,
     fillOrder: fillOrder,
     defaultUnderfill: defaultUnderfill,
@@ -3940,20 +4692,12 @@ if (typeof module !== "undefined") {
     dividerPositions: dividerPositions,
     dividerScale: dividerScale,
     setDivider: setDivider,
-    addSlot: addSlot,
-    removeSlot: removeSlot,
-    splitSlot: splitSlot,
     normalizeCells: normalizeCells,
     totalCells: totalCells,
     cellParts: cellParts,
     partWeight: partWeight,
     partSplit: partSplit,
     partPieces: partPieces,
-    shapeAddSlot: shapeAddSlot,
-    shapeRemoveSlot: shapeRemoveSlot,
-    shapeSplitAlong: shapeSplitAlong,
-    shapeSplitAcross: shapeSplitAcross,
-    shapeMerge: shapeMerge,
     shapeSetCell: shapeSetCell,
     shapeSetPiece: shapeSetPiece,
     growForCount: growForCount,
@@ -3989,9 +4733,11 @@ if (typeof module !== "undefined") {
     normalizeWorkspaceKey: normalizeWorkspaceKey,
     workspaceKey: normalizeWorkspaceKey,
     workspaceSnapshot: workspaceSnapshot,
+    workspaceShownNames: workspaceShownNames,
     workspaceRenames: workspaceRenames,
     uniqueWorkspaceNames: uniqueWorkspaceNames,
     renamedWorkspaces: renamedWorkspaces,
+    namedWorkspaceKey: namedWorkspaceKey,
     workspaceLabel: workspaceLabel,
     findLayout: findLayout,
     findProfile: findProfile,
@@ -4001,10 +4747,14 @@ if (typeof module !== "undefined") {
     parseOmarchyToggleLua: parseOmarchyToggleLua,
     parseOmarchyToggleFiles: parseOmarchyToggleFiles,
     parseOmarchyToggleSnapshot: parseOmarchyToggleSnapshot,
-    omarchyToggleChanges: omarchyToggleChanges,
     followOmarchyToggles: followOmarchyToggles,
     normalizeAppMatch: normalizeAppMatch,
     normalizePin: normalizePin,
+    normalizeEntryId: normalizeEntryId,
+    learnedPin: learnedPin,
+    carryLauncher: carryLauncher,
+    pinsToReview: pinsToReview,
+    rebuiltPins: rebuiltPins,
     normalizeGroup: normalizeGroup,
     MAX_GROUP_WINDOWS: MAX_GROUP_WINDOWS,
     MAX_COMMAND_LENGTH: MAX_COMMAND_LENGTH,
@@ -4014,7 +4764,6 @@ if (typeof module !== "undefined") {
     slotApps: slotApps,
     swappedPins: swappedPins,
     dropDirections: dropDirections,
-    movePlaceInto: movePlaceInto,
     captureLayout: captureLayout,
     tiledTargets: tiledTargets,
     clientSnapshot: clientSnapshot,
@@ -4032,12 +4781,14 @@ if (typeof module !== "undefined") {
     catchEntries: catchEntries,
     catchesForWorkspace: catchesForWorkspace,
     catchedApps: catchedApps,
-    movedCatches: movedCatches,
     swappedCatches: swappedCatches,
     pinsForWorkspace: pinsForWorkspace,
+    inPlaceOrder: inPlaceOrder,
     pinnedWorkspace: pinnedWorkspace,
     searchApps: searchApps,
     normalizeCatalogEntry: normalizeCatalogEntry,
+    catalogIndex: catalogIndex,
+    argumentList: argumentList,
     launchAppLua: launchAppLua,
     shellCommandFromArgs: shellCommandFromArgs,
     terminalLaunch: terminalLaunch,
@@ -4053,6 +4804,8 @@ if (typeof module !== "undefined") {
     launchToken: launchToken,
     matchLaunchedWindows: matchLaunchedWindows,
     gatherAppLua: gatherAppLua,
+    swapWindowsLua: swapWindowsLua,
+    arrangeWindowsLua: arrangeWindowsLua,
     ungroupAppLua: ungroupAppLua,
     swappedWorkspaces: swappedWorkspaces,
     swapWorkspacesLua: swapWorkspacesLua,

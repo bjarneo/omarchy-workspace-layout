@@ -64,7 +64,8 @@ Item {
 
   // Ask for whichever is larger: with fewer windows than places this draws the
   // whole shape, and with more it draws the stacking the overflow rule creates.
-  readonly property int drawnCount: Math.max(1, Math.max(root.windowCount, root.isRatio ? root.placeCount : 1))
+  // A grid has no places of its own, so it shows what 4 windows look like.
+  readonly property int drawnCount: Math.max(root.windowCount, root.isRatio ? root.placeCount : 4)
   readonly property var rects: Model.slotRects(root.spec, root.drawnCount)
   readonly property var dividers: root.isRatio ? Model.dividerPositions(root.spec.weights) : []
 
@@ -80,6 +81,17 @@ Item {
   // What each drawn place is — slot, part, piece — so a handle knows what it
   // would be moving.
   readonly property var rectAddresses: Model.placeAddresses(root.spec, root.drawnCount)
+
+  // The places as they are read, for the arrow keys. A place number is the order
+  // in which windows arrive, and it does not say where the place is.
+  readonly property var reading: {
+    var out = root.rects.map(function(rect, index) { return index + 1 })
+    return out.sort(function(a, b) {
+      var p = root.rects[a - 1]
+      var q = root.rects[b - 1]
+      return root.horizontal ? (p.x - q.x) || (p.y - q.y) : (p.y - q.y) || (p.x - q.x)
+    })
+  }
 
   // The dividers *inside* a divided part, running back along the grain. The
   // third level: a stacked half cut into two columns has one of these.
@@ -168,6 +180,30 @@ Item {
     return out
   }
 
+  // What the pointer can do where it is now, for the line below the canvas.
+  // Empty when it is not on the canvas.
+  property int overPlace: 0
+  property string overControl: ""
+  readonly property string hint: {
+    if (root.carrying > 0) {
+      if (root.carryOver === 0 || root.carryOver === root.carrying) return "Take it to another place"
+      if (root.carryEdge !== "") return "Release to split place " + root.carryOver
+      return root.carryZones ? "Release to swap, or go to an edge to split" : "Release to swap places " + root.carrying + " and " + root.carryOver
+    }
+    if (root.dragging) return "Hold Shift for a free size"
+    if (root.overControl === "divider") return "Drag to resize, double-click for equal sizes"
+    if (root.overControl === "along") return root.horizontal ? "Split side by side" : "Split top and bottom"
+    if (root.overControl === "across") return root.horizontal ? "Split top and bottom" : "Split side by side"
+    if (root.overPlace > 0) return "Click to add an app, right-click for more, drag to swap"
+    return ""
+  }
+
+  // The keyboard cursor, a 1-based place number or 0.
+  property int cursorPlace: 0
+
+  readonly property int moveMs: typeof Style.duration === "function" ? Style.duration(110) : 110
+  readonly property int fadeMs: typeof Style.duration === "function" ? Style.duration(90) : 90
+
   // The tile being carried, and the one under the cursor, both 1-based place
   // numbers. Zero for neither.
   property int carrying: 0
@@ -243,15 +279,26 @@ Item {
   property int activePiece: -1
   readonly property bool dragging: activeDivider >= 0 || activeCross >= 0 || activePiece >= 0
 
-  implicitHeight: Style.space(140)
+  // The most height that the screen may take on the canvas.
+  property int maxStage: Style.space(200)
+  readonly property int margin: Style.spacing.lg
+  implicitHeight: Math.min(maxStage, Math.round((width - margin * 2) / aspect)) + margin * 2
+
+  // The desk that the screen stands on. It fills the width, so the canvas lines
+  // up with the rest of the panel on a monitor of any shape.
+  Rectangle {
+    anchors.fill: parent
+    color: Util.alpha(root.foreground, 0.03)
+    radius: Style.cornerRadius
+  }
 
   // The stage keeps the monitor's proportions so a 25% column looks like 25% of
   // the actual screen, not 25% of a box the panel happened to be.
   Item {
     id: stage
     anchors.centerIn: parent
-    width: Math.min(parent.width, parent.height * root.aspect)
-    height: Math.min(parent.height, parent.width / root.aspect)
+    width: Math.min(parent.width - root.margin * 2, height * root.aspect)
+    height: parent.height - root.margin * 2
 
     Rectangle {
       anchors.fill: parent
@@ -277,6 +324,7 @@ Item {
         readonly property var modelData: root.rects[tile.index] || { x: 0, y: 0, w: 0, h: 0 }
         readonly property bool occupied: index < root.windowCount
         readonly property bool targeted: root.selectedSlot === tile.index + 1
+        readonly property bool pointed: root.cursorPlace === tile.index + 1
         readonly property bool carried: root.carrying === tile.index + 1
         readonly property bool dropTarget: root.carryOver === tile.index + 1 && !tile.carried
         readonly property var apps: {
@@ -290,10 +338,10 @@ Item {
         width: modelData.w * stage.width
         height: modelData.h * stage.height
 
-        Behavior on x { enabled: !root.dragging; NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }
-        Behavior on y { enabled: !root.dragging; NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }
-        Behavior on width { enabled: !root.dragging; NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }
-        Behavior on height { enabled: !root.dragging; NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }
+        Behavior on x { enabled: !root.dragging; NumberAnimation { duration: root.moveMs; easing.type: Easing.OutCubic } }
+        Behavior on y { enabled: !root.dragging; NumberAnimation { duration: root.moveMs; easing.type: Easing.OutCubic } }
+        Behavior on width { enabled: !root.dragging; NumberAnimation { duration: root.moveMs; easing.type: Easing.OutCubic } }
+        Behavior on height { enabled: !root.dragging; NumberAnimation { duration: root.moveMs; easing.type: Easing.OutCubic } }
 
         Rectangle {
           anchors.fill: parent
@@ -306,14 +354,20 @@ Item {
               ? Util.alpha(root.accent, 0.3)
               : (tile.occupied ? Util.alpha(root.accent, 0.16)
                 : (tileHover.hovered ? Util.alpha(root.foreground, 0.07) : "transparent")))
-          border.width: (tile.targeted || tile.dropTarget) ? 2 : 1
-          border.color: (tile.targeted || tile.dropTarget || tile.occupied)
-            ? Util.alpha(root.accent, (tile.targeted || tile.dropTarget) ? 1 : 0.75)
+          border.width: (tile.targeted || tile.dropTarget || tile.pointed) ? 2 : 1
+          border.color: (tile.targeted || tile.dropTarget || tile.pointed || tile.occupied)
+            ? Util.alpha(root.accent, (tile.targeted || tile.dropTarget || tile.pointed) ? 1 : 0.75)
             : Util.alpha(root.foreground, tileHover.hovered ? 0.4 : 0.22)
 
-          Behavior on color { ColorAnimation { duration: 90 } }
+          Behavior on color { ColorAnimation { duration: root.fadeMs } }
 
-          HoverHandler { id: tileHover }
+          HoverHandler {
+            id: tileHover
+            onHoveredChanged: {
+              if (hovered) root.overPlace = tile.index + 1
+              else if (root.overPlace === tile.index + 1) root.overPlace = 0
+            }
+          }
 
           // Declared before the labels so a click anywhere on the tile picks
           // the slot; the divider handles are drawn after the tiles and keep
@@ -396,10 +450,10 @@ Item {
             height: (root.carryEdge === "top" || root.carryEdge === "bottom")
               ? parent.height / 2 : parent.height
 
-            Behavior on x { NumberAnimation { duration: 80 } }
-            Behavior on y { NumberAnimation { duration: 80 } }
-            Behavior on width { NumberAnimation { duration: 80 } }
-            Behavior on height { NumberAnimation { duration: 80 } }
+            Behavior on x { NumberAnimation { duration: root.fadeMs; easing.type: Easing.OutCubic } }
+            Behavior on y { NumberAnimation { duration: root.fadeMs; easing.type: Easing.OutCubic } }
+            Behavior on width { NumberAnimation { duration: root.fadeMs; easing.type: Easing.OutCubic } }
+            Behavior on height { NumberAnimation { duration: root.fadeMs; easing.type: Easing.OutCubic } }
           }
 
           // The two cuts, on the tile itself. The menu has them too, but a
@@ -414,37 +468,52 @@ Item {
               && tile.width > Style.space(52) && tile.height > Style.space(34)
 
             Repeater {
-              model: [
-                { key: "along", glyph: root.horizontal ? "\u2194" : "\u2195" },
-                { key: "across", glyph: root.horizontal ? "\u2195" : "\u2194" }
-              ]
+              model: ["along", "across"]
 
               Rectangle {
                 id: cutButton
-                required property var modelData
+                required property string modelData
 
-                width: Style.space(18)
+                width: Style.space(20)
                 height: Style.space(18)
                 radius: Style.cornerRadius
                 color: cutHover.hovered
                   ? Util.alpha(root.accent, 0.85)
                   : Util.alpha(root.foreground, 0.18)
 
-                Text {
+                Accessible.role: Accessible.Button
+                Accessible.name: ((cutButton.modelData === "along") === root.horizontal
+                  ? "Split side by side" : "Split top and bottom") + ", place " + (tile.index + 1)
+                Accessible.onPressAction: root.splitRequested(tile.index + 1, cutButton.modelData)
+
+                // The cut itself, drawn small. In a layout of rows the two
+                // directions trade places, and so do the pictures.
+                LayoutThumb {
                   anchors.centerIn: parent
-                  textFormat: Text.PlainText
-                  text: cutButton.modelData.glyph
-                  color: cutHover.hovered ? Commons.Color.popups.background : root.foreground
-                  font.family: Style.font.family
-                  font.pixelSize: Style.font.caption
+                  width: Style.space(12)
+                  height: Style.space(9)
+                  layout: ({ weights: [50, 50],
+                    orientation: (cutButton.modelData === "along") === root.horizontal ? "columns" : "rows" })
+                  stroke: cutHover.hovered ? Commons.Color.popups.background : root.foreground
                 }
 
-                HoverHandler { id: cutHover }
+                HoverHandler {
+                  id: cutHover
+                  onHoveredChanged: {
+                    if (hovered) root.overControl = cutButton.modelData
+                    else if (root.overControl === cutButton.modelData) root.overControl = ""
+                  }
+                }
 
                 MouseArea {
                   anchors.fill: parent
                   cursorShape: Qt.PointingHandCursor
-                  onClicked: root.splitRequested(tile.index + 1, cutButton.modelData.key)
+                  onClicked: {
+                    // The split builds new tiles, and this button may not be
+                    // there to notice that the pointer left it.
+                    root.overControl = ""
+                    root.splitRequested(tile.index + 1, cutButton.modelData)
+                  }
                 }
               }
             }
@@ -512,10 +581,12 @@ Item {
             anchors.top: parent.top
             anchors.leftMargin: Style.spacing.xs
             anchors.topMargin: Style.spacing.xxs
-            visible: tile.occupied && parent.width > Style.space(30) && parent.height > Style.space(24)
+            // The number that pins, menus and the command line use, so it shows
+            // on an empty place too.
+            visible: parent.width > Style.space(30) && parent.height > Style.space(24)
             textFormat: Text.PlainText
             text: String(tile.index + 1)
-            color: Util.alpha(root.foreground, 0.5)
+            color: Util.alpha(root.foreground, tile.occupied ? 0.6 : 0.4)
             font.family: Style.font.family
             font.pixelSize: Style.font.caption
           }
@@ -545,8 +616,8 @@ Item {
         width: root.horizontal ? grab : stage.width
         height: root.horizontal ? stage.height : grab
 
-        Behavior on x { enabled: !root.dragging; NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }
-        Behavior on y { enabled: !root.dragging; NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }
+        Behavior on x { enabled: !root.dragging; NumberAnimation { duration: root.moveMs; easing.type: Easing.OutCubic } }
+        Behavior on y { enabled: !root.dragging; NumberAnimation { duration: root.moveMs; easing.type: Easing.OutCubic } }
 
         Rectangle {
           anchors.centerIn: parent
@@ -556,12 +627,13 @@ Item {
           color: handle.hot ? root.accent : Util.alpha(root.foreground, 0.35)
           opacity: root.editable ? 1 : 0.3
 
-          Behavior on color { ColorAnimation { duration: 90 } }
+          Behavior on color { ColorAnimation { duration: root.fadeMs } }
         }
 
         HoverHandler {
           id: hover
           enabled: root.editable
+          onHoveredChanged: root.overControl = hovered ? "divider" : ""
           cursorShape: root.horizontal ? Qt.SizeHorCursor : Qt.SizeVerCursor
         }
 
@@ -626,8 +698,8 @@ Item {
         width: root.horizontal ? spec.span * stage.width : grab
         height: root.horizontal ? grab : spec.span * stage.height
 
-        Behavior on x { enabled: !root.dragging; NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }
-        Behavior on y { enabled: !root.dragging; NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }
+        Behavior on x { enabled: !root.dragging; NumberAnimation { duration: root.moveMs; easing.type: Easing.OutCubic } }
+        Behavior on y { enabled: !root.dragging; NumberAnimation { duration: root.moveMs; easing.type: Easing.OutCubic } }
 
         Rectangle {
           anchors.centerIn: parent
@@ -637,12 +709,13 @@ Item {
           color: crossHandle.hot ? root.accent : Util.alpha(root.foreground, 0.35)
           opacity: root.editable ? 1 : 0.3
 
-          Behavior on color { ColorAnimation { duration: 90 } }
+          Behavior on color { ColorAnimation { duration: root.fadeMs } }
         }
 
         HoverHandler {
           id: crossHover
           enabled: root.editable
+          onHoveredChanged: root.overControl = hovered ? "divider" : ""
           cursorShape: root.horizontal ? Qt.SizeVerCursor : Qt.SizeHorCursor
         }
 
@@ -716,8 +789,8 @@ Item {
         width: root.horizontal ? grab : spec.span * stage.width
         height: root.horizontal ? spec.span * stage.height : grab
 
-        Behavior on x { enabled: !root.dragging; NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }
-        Behavior on y { enabled: !root.dragging; NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }
+        Behavior on x { enabled: !root.dragging; NumberAnimation { duration: root.moveMs; easing.type: Easing.OutCubic } }
+        Behavior on y { enabled: !root.dragging; NumberAnimation { duration: root.moveMs; easing.type: Easing.OutCubic } }
 
         Rectangle {
           anchors.centerIn: parent
@@ -727,12 +800,13 @@ Item {
           color: pieceHandle.hot ? root.accent : Util.alpha(root.foreground, 0.35)
           opacity: root.editable ? 1 : 0.3
 
-          Behavior on color { ColorAnimation { duration: 90 } }
+          Behavior on color { ColorAnimation { duration: root.fadeMs } }
         }
 
         HoverHandler {
           id: pieceHover
           enabled: root.editable
+          onHoveredChanged: root.overControl = hovered ? "divider" : ""
           cursorShape: root.horizontal ? Qt.SizeHorCursor : Qt.SizeVerCursor
         }
 

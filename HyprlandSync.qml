@@ -3,17 +3,21 @@ import Quickshell
 import Quickshell.Io
 import Quickshell.Hyprland
 import "Model.js" as Model
+import "Shared.js" as Shared
 
-// Keep full syncs, one-shot actions, and swaps in order. Preview has a separate latest-wins queue.
+// Everything this plugin asks of Hyprland. Full syncs, one-shot actions, and
+// swaps run in order. Preview has a separate latest-wins queue.
+//
+// `sync` applies the document now, for an action in this copy. `refresh` is for
+// everything else, and only the copy that leads answers it. See Shared.js.
 Item {
   id: root
 
   property var config: null
   property bool active: true
-  property var workspaceIds: []
-  property var workspaceMonitors: ({})
-  property bool manageLoader: false
   property string sourceToken: ""
+  property int rank: 1
+  property bool leads: false
 
   readonly property string home: Quickshell.env("HOME")
   readonly property string configDir: Quickshell.env("XDG_CONFIG_HOME") || (home + "/.config")
@@ -26,22 +30,27 @@ Item {
   property var monitorBlocks: ({})
   property bool monitorBlocksLoaded: false
 
-  property bool loaderInstalled: false
-  property bool loaderChecked: false
   property string lastError: ""
   property bool applied: false
   property bool workspacesReady: false
-  property var liveWorkspaceMonitors: ({})
-  property var liveWorkspaceLayouts: ({})
-  property var previousWorkspaceNames: null
+  property var live: ({ monitors: ({}), layouts: ({}) })
+  readonly property var liveWorkspaceMonitors: Model.mergeMonitorBlockOwners(live.monitors, monitorBlocks)
+  readonly property var liveWorkspaceLayouts: live.layouts
   property bool syncWanted: false
+  property bool syncForced: false
+  property int retryDelay: 1000
   property string pendingSync: ""
   property string currentSync: ""
   property string pendingToken: ""
   property string currentToken: ""
-  property string lastLuaWritten: ""
+  property var currentReleases: []
   property var pendingGathers: []
   property string pendingPreview: ""
+
+  // A command runs that can change the windows. The preview of a drag keeps the
+  // layout, so it does not count.
+  readonly property bool busy: workspaceRead.running || syncProcess.running
+    || gatherProcess.running || swapProcess.running
 
   property bool swapping: false
   property bool swapInFlight: false
@@ -50,41 +59,136 @@ Item {
   property string swapTo: ""
   property string swapProfile: ""
 
-  signal synced()
-  signal workspacesRead(var workspaces)
+  // Save this document: somebody else took a workspace, with Super+L for
+  // example, so the plugin lets go of it.
+  signal followed(var document)
   signal workspacesRenamed(var renames)
+  // Hyprland runs new rules, or a command moved a window.
+  signal ran()
   signal swapped(string from, string to, string profile)
   signal swapFailed(string from, string to, string message)
 
+  Component.onCompleted: Shared.join(root)
+  Component.onDestruction: Shared.leave(root)
+  onActiveChanged: refresh()
+  onLeadsChanged: {
+    if (!leads) return
+    hyprlandLuaFile.reload()
+    refresh()
+  }
+
   function sync() {
+    retryDelay = 1000
+    request(true)
+  }
+
+  function refresh() {
+    if (leads) refreshTimer.restart()
+  }
+
+  function request(forced) {
     if (!active || !config) return
     syncWanted = true
+    if (forced) syncForced = true
     pendingSync = ""
     drive()
+  }
+
+  // The answers that the copies share, through Shared.tell.
+  function adoptLive(reply) {
+    live = reply
+    workspacesReady = true
+  }
+
+  function adoptResult(message) {
+    lastError = message
+    if (message === "") applied = true
+  }
+
+  function adoptRenames(renames) {
+    workspacesRenamed(renames)
   }
 
   function abortPendingSwap(message) {
     if (!swapping || swapInFlight) return
     pendingSwap = ""
     swapping = false
+    Shared.endSwap()
     swapFailed(swapFrom, swapTo, message)
   }
 
+  // False when this reply led to a new document. The sync then starts again as
+  // soon as that document is on the disk.
   function acceptWorkspaces(text) {
     var workspaces = JSON.parse(text)
     if (!(workspaces instanceof Array)) throw new Error("Invalid workspace reply")
-    var live = Model.workspaceSnapshot(workspaces)
-    var renames = Model.workspaceRenames(previousWorkspaceNames, live.names)
-    if (Model.uniqueWorkspaceNames(live.names)) previousWorkspaceNames = live.names
-    liveWorkspaceMonitors = Model.mergeMonitorBlockOwners(live.monitors, monitorBlocks)
-    liveWorkspaceLayouts = live.layouts
-    workspacesReady = true
-    if (Object.keys(renames).length > 0) workspacesRenamed(renames)
-    workspacesRead(workspaces)
-    if (!syncWanted) {
-      pendingSync = Model.generateLua(config, live.ids, live.monitors, monitorBlocks)
-      pendingToken = sourceToken
+    var reply = Model.workspaceSnapshot(workspaces)
+    var renames = Model.workspaceRenames(Shared.state.names, reply.names)
+    if (Model.uniqueWorkspaceNames(reply.names)) Shared.state.names = reply.names
+    Shared.state.live = reply
+    Shared.tell("adoptLive", reply)
+    var before = config
+    if (Object.keys(renames).length > 0) Shared.tell("adoptRenames", renames)
+    if (Shared.state.applied !== "") {
+      var seen = Model.followLiveLayouts(config, reply, Shared.state.seen)
+      Shared.state.seen = seen
+      if (seen.document) letGo(seen.document)
+      else if (Object.keys(seen.suspects).length > 0) Shared.refresh()
     }
+    if (config !== before) {
+      syncWanted = true
+      retryTimer.interval = 60
+      retryTimer.restart()
+      return false
+    }
+    if (syncWanted) return true
+    var lua = Model.generateLua(config, reply.ids, reply.monitors, monitorBlocks)
+    if (!syncForced && lua === Shared.state.applied && Object.keys(Shared.state.released).length === 0) {
+      settle()
+      return true
+    }
+    syncForced = false
+    pendingSync = lua
+    pendingToken = sourceToken
+    return true
+  }
+
+  // Somebody else took a workspace, so the document lets go of it. Hyprland
+  // hears of that with the next sync, whichever copy runs it.
+  function letGo(document) {
+    var ids = Model.releasedWorkspaces(config, document, liveWorkspaceMonitors)
+    for (var i = 0; i < ids.length; i++) Shared.state.released[ids[i]] = true
+    followed(document)
+  }
+
+  // Something other than a full sync is about to change the rules.
+  function forgetApplied() {
+    Shared.state.applied = ""
+    Shared.state.seen = null
+  }
+
+  // Hyprland runs what the document says.
+  function settle() {
+    retryDelay = 1000
+    Shared.tell("adoptResult", "")
+  }
+
+  // Hyprland answered a command, from this copy or from another one. With new
+  // rules, the document decides about the workspaces it names.
+  function noteRun(rules) {
+    if (rules && leads) toggles.prune()
+    ran()
+  }
+
+  function syncFailed(message) {
+    // Another copy saved the document a moment ago, and the next try has it. So
+    // this failure is only news when it stays.
+    if (message.indexOf(Model.CONFIG_CHANGED) === -1 || retryDelay > 2000) Shared.tell("adoptResult", message)
+    abortPendingSwap(message)
+    syncWanted = true
+    retryTimer.interval = retryDelay
+    retryDelay = Math.min(30000, retryDelay * 2)
+    retryTimer.restart()
   }
 
   // Each full sync reads the real monitor map. QML's cache can lag behind a workspace swap.
@@ -92,14 +196,18 @@ Item {
   function drive() {
     if (!active || !config || !monitorBlocksLoaded || swapInFlight || workspaceRead.running
       || syncProcess.running || gatherProcess.running || previewProcess.running) return
+    if (Shared.state.swapper && Shared.state.swapper !== root) return
     if (syncWanted) {
       syncWanted = false
       workspaceRead.running = true
     } else if (pendingSync !== "") {
       currentSync = pendingSync
       currentToken = pendingToken
+      currentReleases = Object.keys(Shared.state.released)
       pendingSync = ""
-      syncProcess.command = Model.hyprctlEvalArgs(Model.guardConfigLua(currentSync, documentPath, currentToken))
+      forgetApplied()
+      syncProcess.command = Model.hyprctlEvalArgs(
+        Model.guardConfigLua(Model.letGoLua(currentReleases) + currentSync, documentPath, currentToken))
       syncProcess.running = true
     } else if (pendingGathers.length > 0) {
       var next = pendingGathers[0]
@@ -111,6 +219,7 @@ Item {
       pendingSwap = ""
       swapInFlight = true
       workspacesReady = false
+      forgetApplied()
       swapProcess.running = true
     }
   }
@@ -122,13 +231,9 @@ Item {
     onExited: function(exitCode, exitStatus) {
       try {
         if (exitCode !== 0 || exitStatus !== 0) throw new Error("hyprctl exits " + exitCode)
-        root.acceptWorkspaces(workspaceReply.text)
-        root.drive()
+        if (root.acceptWorkspaces(workspaceReply.text)) root.drive()
       } catch (error) {
-        root.lastError = "Cannot read Hyprland workspaces: " + error
-        root.abortPendingSwap(root.lastError)
-        root.syncWanted = true
-        retrySync.restart()
+        root.syncFailed("Cannot read Hyprland workspaces: " + error)
       }
     }
   }
@@ -139,20 +244,19 @@ Item {
     stderr: StdioCollector { id: syncError; waitForEnd: true }
     onExited: function(exitCode, exitStatus) {
       if (exitCode !== 0 || exitStatus !== 0) {
-        root.lastError = root.processError(syncReply.text || syncError.text, exitCode)
-        root.abortPendingSwap(root.lastError)
-        root.syncWanted = true
-        retrySync.restart()
+        root.syncFailed(root.processError(syncReply.text || syncError.text, exitCode))
         return
       }
-      root.lastError = ""
-      root.applied = true
-      if (root.currentSync !== root.lastLuaWritten) {
-        root.lastLuaWritten = root.currentSync
+      Shared.state.applied = root.currentSync
+      root.currentReleases.forEach(function(id) { delete Shared.state.released[id] })
+      if (root.currentSync !== Shared.state.written) {
+        Shared.state.written = root.currentSync
         luaFile.setText(root.currentSync)
       }
-      root.synced()
-      root.drive()
+      root.settle()
+      Shared.tell("noteRun", true)
+      // Read once more, so that each copy knows the layouts that run now.
+      root.request(false)
     }
   }
 
@@ -162,13 +266,13 @@ Item {
   }
 
   Timer {
-    id: retrySync
-    interval: 1000
+    id: retryTimer
     onTriggered: root.drive()
   }
 
   function preview(layout) {
     if (!active || swapping || !layout) return
+    forgetApplied()
     pendingPreview = Model.livePreviewLua(layout)
     flushPreview()
   }
@@ -196,6 +300,24 @@ Item {
     drive()
   }
 
+  // Two windows trade places on the workspace. Nothing in the document changes.
+  function swapWindows(workspaceId, from, to) {
+    if (!active || swapping) return
+    var lua = Model.swapWindowsLua(workspaceId, from, to)
+    if (lua === "") return
+    pendingGathers = pendingGathers.concat([lua])
+    drive()
+  }
+
+  // Runs after the sync that brings a captured layout.
+  function arrangeWindows(workspaceId, addresses) {
+    if (!active || swapping) return
+    var lua = Model.arrangeWindowsLua(workspaceId, addresses)
+    if (lua === "") return
+    pendingGathers = pendingGathers.concat([lua])
+    drive()
+  }
+
   function launch(command, workspaceId, follow) {
     if (!active || swapping) return
     var lua = Model.launchAppLua(command, workspaceId, follow)
@@ -217,13 +339,15 @@ Item {
     stdout: StdioCollector { id: gatherReply; waitForEnd: true }
     onExited: function(exitCode, exitStatus) {
       if (exitCode !== 0 || exitStatus !== 0) root.lastError = root.processError(gatherReply.text, exitCode)
+      Shared.tell("noteRun", false)
       root.drive()
     }
   }
 
   function swap(from, to) {
     var lua = Model.swapWorkspacesLua(from, to)
-    if (!active || lua === "" || swapping) return false
+    if (!active || lua === "" || swapping || Shared.state.swapper) return false
+    Shared.state.swapper = root
     swapFrom = String(from)
     swapTo = String(to)
     swapProfile = Model.activeProfile(config).name
@@ -247,6 +371,7 @@ Item {
       root.swapping = false
       root.swapInFlight = false
       root.sync()
+      Shared.endSwap()
     }
   }
 
@@ -261,7 +386,7 @@ Item {
       var first = !root.monitorBlocksLoaded
       root.monitorBlocksLoaded = true
       if (first) root.drive()
-      else if (root.active && root.config) eventSync.restart()
+      else root.refresh()
     }
     onLoadFailed: {
       var hadBlocks = Object.keys(root.monitorBlocks).length > 0
@@ -269,7 +394,7 @@ Item {
       var first = !root.monitorBlocksLoaded
       root.monitorBlocksLoaded = true
       if (first) root.drive()
-      else if (hadBlocks && root.active && root.config) eventSync.restart()
+      else if (hadBlocks) root.refresh()
     }
   }
 
@@ -279,13 +404,14 @@ Item {
     atomicWrites: true
     watchChanges: false
     printErrors: false
-    onLoaded: root.lastLuaWritten = text()
+    onLoaded: if (Shared.state.written === null) Shared.state.written = text()
     onSaveFailed: {
-      root.lastLuaWritten = ""
-      root.lastError = "Cannot save the generated layouts: " + root.luaPath
+      Shared.state.written = ""
+      Shared.tell("adoptResult", "Cannot save the generated layouts: " + root.luaPath)
     }
   }
 
+  // The line in the user's config that loads the generated file.
   FileView {
     id: hyprlandLuaFile
     path: root.hyprlandLuaPath
@@ -294,47 +420,57 @@ Item {
     printErrors: false
     onLoaded: {
       var current = text()
-      root.loaderChecked = true
-      if (!root.manageLoader) {
-        root.loaderInstalled = !Model.needsLoader(current)
-        return
-      }
-      if (Model.needsLoader(current)) setText(Model.withLoader(current))
-      root.loaderInstalled = true
+      if (root.leads && Model.needsLoader(current)) setText(Model.withLoader(current))
     }
-    onLoadFailed: {
-      root.loaderChecked = true
-      root.loaderInstalled = false
-    }
-    onSaveFailed: root.lastError = "Cannot install the layout loader: " + root.hyprlandLuaPath
+    onSaveFailed: Shared.tell("adoptResult", "Cannot install the layout loader: " + root.hyprlandLuaPath)
   }
 
-  function ensureLoader() {
-    hyprlandLuaFile.reload()
+  OmarchyToggleFollow {
+    id: toggles
+    config: root.config
+    workspaceMonitors: root.liveWorkspaceMonitors
+    watching: root.leads
+    active: root.leads && root.active && root.workspacesReady && !root.swapping
+    onFollowed: function(document) { root.letGo(document) }
+    onPressed: root.refresh()
+  }
+
+  // Two workspaces traded numbers, and Omarchy's files are keyed by number.
+  function forgetToggles(ids) {
+    if (leads) toggles.forget(ids)
   }
 
   Connections {
     target: Hyprland
+    enabled: root.leads
     function onRawEvent(event) {
-      if (event.name === "destroyworkspacev2" && root.previousWorkspaceNames) {
-        var names = root.previousWorkspaceNames
-        delete names[String(event.data).split(",")[0]]
-        root.previousWorkspaceNames = names
+      // Hyprland can give the id of a destroyed workspace to a new one.
+      if (event.name === "destroyworkspacev2" && Shared.state.names) {
+        delete Shared.state.names[String(event.data).split(",")[0]]
       }
       if (event.name === "changeworkspaceid" || event.name === "moveworkspacev2") {
-        if (typeof Hyprland.refreshMonitors === "function") Hyprland.refreshMonitors()
-        if (typeof Hyprland.refreshWorkspaces === "function") Hyprland.refreshWorkspaces()
+        Hyprland.refreshMonitors()
+        Hyprland.refreshWorkspaces()
+      }
+      // A reload runs the generated file again, which can be older than the
+      // document or gone.
+      if (event.name === "configreloaded") {
+        root.forgetApplied()
+        Shared.state.written = null
+        luaFile.reload()
       }
       if (["configreloaded", "renameworkspace", "createworkspacev2", "destroyworkspacev2",
         "moveworkspacev2", "changeworkspaceid", "monitoraddedv2", "monitorremoved"].indexOf(event.name) !== -1) {
-        eventSync.restart()
+        root.refresh()
       }
     }
   }
 
+  // One edit saves a file, and a workspace that moves makes 3 events. A short
+  // wait makes one round trip of them.
   Timer {
-    id: eventSync
+    id: refreshTimer
     interval: 180
-    onTriggered: root.sync()
+    onTriggered: root.request(false)
   }
 }

@@ -14,4 +14,12 @@ function qmlFunction(file, name, scope) {
     source.slice(start, end) + "\n} }")(scope)
 }
 
-module.exports = { qmlFunction }
+// Load a `.pragma library` file, which only QML can read as it is. Each call
+// gives a new instance, as a new shell process does.
+function qmlLibrary(file, names) {
+  const source = fs.readFileSync(path.join(__dirname, "..", file), "utf8").replace(/^\.pragma library$/m, "")
+  const parts = names.map((name) => "get " + name + "() { return " + name + " }")
+  return new Function(source + "\nreturn { " + parts.join(", ") + " }")()
+}
+
+module.exports = { qmlFunction, qmlLibrary }
