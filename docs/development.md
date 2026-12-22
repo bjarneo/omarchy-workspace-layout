@@ -169,6 +169,8 @@ Established by probing 0.56.2 and 0.57.2. The Lua stubs are at
 - **A new layout on the visible workspace gives the keyboard to a window.** The
   panel loses it, and the next key goes to that window. So `Panel.holdKeyboard`
   asks for the keyboard in the exclusive way while `HyprlandSync.busy` is true.
+  Hyprland learns about that with the next frame of the panel, so `holdTimer`
+  makes the rules wait for 50 ms when the panel is open.
 - **No event tells about a layout change.** `followLiveLayouts` compares the
   layouts that Hyprland reports with the ones that ran before.
 - `layout = ""` in a workspace rule means dwindle. It does not mean "the default".

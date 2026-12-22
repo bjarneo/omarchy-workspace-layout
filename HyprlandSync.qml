@@ -39,6 +39,8 @@ Item {
   property bool syncWanted: false
   property bool syncForced: false
   property int retryDelay: 1000
+  // An open panel holds the keyboard while `busy` is true. See holdTimer.
+  property bool holdsKeyboard: false
   property string pendingSync: ""
   property string currentSync: ""
   property string pendingToken: ""
@@ -49,7 +51,7 @@ Item {
 
   // A command runs that can change the windows. The preview of a drag keeps the
   // layout, so it does not count.
-  readonly property bool busy: workspaceRead.running || syncProcess.running
+  readonly property bool busy: workspaceRead.running || holdTimer.running || syncProcess.running
     || gatherProcess.running || swapProcess.running
 
   property bool swapping: false
@@ -194,12 +196,13 @@ Item {
   // Each full sync reads the real monitor map. QML's cache can lag behind a workspace swap.
   // Wait for the initial monitor-blocks read so the first sync sees per-monitor ownership.
   function drive() {
-    if (!active || !config || !monitorBlocksLoaded || swapInFlight || workspaceRead.running
+    if (!active || !config || !monitorBlocksLoaded || swapInFlight || workspaceRead.running || holdTimer.running
       || syncProcess.running || gatherProcess.running || previewProcess.running) return
     if (Shared.state.swapper && Shared.state.swapper !== root) return
     if (syncWanted) {
       syncWanted = false
       workspaceRead.running = true
+      if (holdsKeyboard) holdTimer.restart()
     } else if (pendingSync !== "") {
       currentSync = pendingSync
       currentToken = pendingToken
@@ -222,6 +225,15 @@ Item {
       forgetApplied()
       swapProcess.running = true
     }
+  }
+
+  // Hyprland knows that the panel holds the keyboard after the next frame of the
+  // panel. Rules that arrive before that frame send a key to a window. A slow
+  // frame has the time of 3.
+  Timer {
+    id: holdTimer
+    interval: 50
+    onTriggered: root.drive()
   }
 
   Process {

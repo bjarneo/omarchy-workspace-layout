@@ -2096,6 +2096,7 @@ Panel {
     config: store.config
     active: store.ready
     sourceToken: store.sourceToken
+    holdsKeyboard: root.opened
     onBusyChanged: root.holdKeyboard(busy)
     onRan: root.holdKeyboard(false)
   }
