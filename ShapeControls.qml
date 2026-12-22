@@ -25,17 +25,20 @@ Column {
   signal keepRequested()
 
   readonly property var spec: Model.normalizeLayout(layout)
+  readonly property bool ratio: spec.kind === "ratio"
   readonly property bool grid: spec.kind === "grid"
+  // One tab group with all windows has no shape to change.
+  readonly property bool tabbed: spec.kind === "tabbed"
   readonly property bool inRows: spec.orientation === "rows"
   // A split place has no sensible way to grow: it is not clear which half takes
   // the space of a missing window. So the choice is there for whole places only.
-  readonly property bool canFill: !grid && Model.totalCells(spec.cells) === spec.weights.length
+  readonly property bool canFill: ratio && Model.totalCells(spec.cells) === spec.weights.length
 
   property string cursorZone: ""
   property int cursorIndex: -1
   readonly property var zones: [
-    { key: "shape", count: grid ? 2 : 4, columns: 4 },
-    { key: "more", count: grid ? 0 : overflow.options.length, columns: 3 },
+    { key: "shape", count: tabbed ? 0 : (grid ? 2 : 4), columns: 4 },
+    { key: "more", count: ratio ? overflow.options.length : 0, columns: 3 },
     { key: "fewer", count: canFill ? underfill.options.length : 0, columns: 2 },
     { key: "keep", count: canKeep ? 1 : 0, columns: 1 }
   ]

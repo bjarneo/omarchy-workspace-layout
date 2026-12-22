@@ -239,7 +239,7 @@ Panel {
     var holds = function(entry) { return entry.slots.indexOf(slot) !== -1 }
     if (pinnedHere.some(holds) || caughtHere.some(holds)) out.push({ key: "clear", label: "Clear the apps here" })
     var layout = selectedLayout
-    if (!layout || layout.kind === "grid") return out
+    if (!layout || layout.kind !== "ratio") return out
 
     // The labels say what the user sees. In a layout of rows the two directions
     // trade places.
@@ -481,7 +481,7 @@ Panel {
   // because a grown shape has more places than weights and `ratioRects` reads
   // that as a deliberate split.
   readonly property bool canKeepOverflowPlaces: selectedLayout !== null
-    && selectedLayout.kind !== "grid"
+    && selectedLayout.kind === "ratio"
     && selectedWindowCount > Model.totalCells(selectedLayout.cells)
     && Model.totalCells(selectedLayout.cells) < Model.MAX_SLOTS
 
@@ -1807,8 +1807,8 @@ Panel {
   // means that the number follows the open windows.
   function stepColumns(step) {
     if (!selectedLayout) return
-    if (selectedLayout.kind !== "grid") reshape(Model.steppedShape(selectedLayout, step))
-    else editSelectedLayout(function(layout) {
+    if (selectedLayout.kind === "ratio") reshape(Model.steppedShape(selectedLayout, step))
+    else if (selectedLayout.kind === "grid") editSelectedLayout(function(layout) {
       layout.gridColumns = Math.max(0, Math.min(Model.MAX_SLOTS, layout.gridColumns + step))
     })
   }
@@ -2657,7 +2657,7 @@ Panel {
               visible: root.selectedLayout !== null
               layout: root.selectedLayout
               windowCount: root.selectedWindowCount
-              editable: root.selectedLayout !== null && root.selectedLayout.kind !== "grid"
+              editable: root.selectedLayout !== null && root.selectedLayout.kind === "ratio"
               selectedSlot: root.selectedSlot
               cursorPlace: root.cursorZone === "places" ? canvas.reading[root.cursorIndex] || 0 : 0
               slotApps: root.slotApps
@@ -2683,6 +2683,7 @@ Panel {
               text: {
                 if (!root.selectedLayout) return ""
                 if (canvas.hint !== "" && !canvas.dragging) return canvas.hint
+                if (root.selectedLayout.kind === "tabbed") return "Each window on this workspace is a tab in 1 group"
                 var shape = Model.describeLayout(root.selectedLayout)
                 if (canvas.dragging) return shape + "  ·  " + canvas.hint
                 var windows = root.selectedWindowCount
@@ -2723,7 +2724,7 @@ Panel {
             ShapeControls {
               id: shapeControls
               width: parent.width
-              visible: root.selectedLayout !== null
+              visible: root.selectedLayout !== null && root.selectedLayout.kind !== "tabbed"
               layout: root.selectedLayout
               windowCount: root.selectedWindowCount
               canKeep: root.canKeepOverflowPlaces

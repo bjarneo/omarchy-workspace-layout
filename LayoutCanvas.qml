@@ -53,7 +53,7 @@ Item {
   signal placeDropped(int from, int to, string edge)
 
   readonly property var spec: Model.normalizeLayout(root.layout)
-  readonly property bool isRatio: spec.kind !== "grid"
+  readonly property bool isRatio: spec.kind === "ratio"
   readonly property bool horizontal: spec.orientation !== "rows"
   readonly property int slotCount: spec.weights.length
 
@@ -65,7 +65,7 @@ Item {
   // Ask for whichever is larger: with fewer windows than places this draws the
   // whole shape, and with more it draws the stacking the overflow rule creates.
   // A grid has no places of its own, so it shows what 4 windows look like.
-  readonly property int drawnCount: Math.max(root.windowCount, root.isRatio ? root.placeCount : 4)
+  readonly property int drawnCount: Math.max(root.windowCount, root.spec.kind === "grid" ? 4 : root.placeCount)
   readonly property var rects: Model.slotRects(root.spec, root.drawnCount)
   readonly property var dividers: root.isRatio ? Model.dividerPositions(root.spec.weights) : []
 

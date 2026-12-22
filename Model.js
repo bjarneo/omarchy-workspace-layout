@@ -827,13 +827,13 @@ function uniqueLayoutName(config, base) {
 
 function normalizeLayout(raw) {
   var input = (raw && typeof raw === "object") ? raw : {}
-  var kind = input.kind === "grid" ? "grid" : "ratio"
+  var kind = input.kind === "tabbed" ? "tabbed" : (input.kind === "grid" ? "grid" : "ratio")
   var orientation = input.orientation === "rows" ? "rows" : "columns"
-  var overflow = input.overflow === "first" || input.overflow === "extend"
+  var overflow = kind !== "tabbed" && (input.overflow === "first" || input.overflow === "extend")
     ? input.overflow : "last"
   var fill = input.fill === "order" ? "order" : "largest"
-  var weights = normalizeWeights(input.weights)
-  var cells = normalizeCells(input.cells, weights.length)
+  var weights = kind === "tabbed" ? [100] : normalizeWeights(input.weights)
+  var cells = kind === "tabbed" ? [[100]] : normalizeCells(input.cells, weights.length)
   var underfill = input.underfill === "hold" || input.underfill === "rescale"
     ? input.underfill
     : defaultUnderfill(weights)
@@ -860,6 +860,7 @@ function normalizeLayout(raw) {
 // layout list where drawing a thumbnail would be too much.
 function describeLayout(layout) {
   var spec = normalizeLayout(layout)
+  if (spec.kind === "tabbed") return "one tab group"
   if (spec.kind === "grid") {
     return spec.gridColumns > 0 ? spec.gridColumns + "-column grid" : "auto grid"
   }
@@ -892,7 +893,8 @@ var PRESETS = [
   { id: "thirds", name: "Thirds", kind: "ratio", orientation: "columns", overflow: "extend", weights: [100 / 3, 100 / 3, 100 / 3] },
   { id: "wide-centre", name: "Wide centre", kind: "ratio", orientation: "columns", overflow: "last", weights: [20, 60, 20] },
   { id: "stacked", name: "Stacked", kind: "ratio", orientation: "rows", overflow: "last", weights: [50, 50] },
-  { id: "grid", name: "Grid", kind: "grid", orientation: "columns", overflow: "last", weights: [50, 50], gridColumns: 0 }
+  { id: "grid", name: "Grid", kind: "grid", orientation: "columns", overflow: "last", weights: [50, 50], gridColumns: 0 },
+  { id: "tabbed", name: "Tabbed", kind: "tabbed", weights: [100] }
 ]
 
 // Whether a layout is one of the shipped ones. Editing one starts a copy
@@ -985,15 +987,21 @@ var CONFIG_VERSION = 2
 // layout of Omarchy on every workspace. A pick for all workspaces also set
 // `manageNamed`, so a default without that mark was never a pick.
 //
-// It did not know Hyprland's monocle layout either, so a layout of the user can
-// have that id. That layout gets another one, and keeps its places.
+// It did not know the monocle layout or the tabbed one either, so a layout of the
+// user can have one of these ids. That layout gets another one, and keeps its
+// places. Then the library gets the tabbed layout, one time: a user can delete it.
 function upgradedConfig(input) {
   var out = JSON.parse(JSON.stringify(input))
   var layouts = out.layouts instanceof Array ? out.layouts : []
-  var own = layouts.filter(function(l) { return l && slugify(l.id || l.name || "") === "monocle" })
-  var id = own.length > 0 ? uniqueLayoutId(out, "monocle-custom") : "monocle"
-  var moved = function(value) { return own.length > 0 && value === "monocle" ? id : value }
-  own.forEach(function(layout) { layout.id = id })
+  var ids = {}
+  ;["monocle", "tabbed"].forEach(function(id) {
+    layouts.forEach(function(layout) {
+      if (!layout || layout.kind === "tabbed" || slugify(layout.id || layout.name || "") !== id) return
+      if (!ids[id]) ids[id] = uniqueLayoutId(out, id + "-custom")
+      layout.id = ids[id]
+    })
+  })
+  var moved = function(value) { return ids.hasOwnProperty(value) ? ids[value] : value }
   var profiles = out.profiles instanceof Array ? out.profiles : []
   profiles.forEach(function(profile) {
     if (!profile || typeof profile !== "object") return
@@ -1002,11 +1010,14 @@ function upgradedConfig(input) {
     ;[profile.assignments, profile.monitors].forEach(function(map) {
       for (var key in (map || {})) map[key] = moved(map[key])
     })
-    if (own.length > 0 && profile.catches && profile.catches.monocle) {
-      profile.catches[id] = profile.catches.monocle
-      delete profile.catches.monocle
+    for (var id in ids) {
+      if (!profile.catches || !profile.catches[id]) continue
+      profile.catches[ids[id]] = profile.catches[id]
+      delete profile.catches[id]
     }
   })
+  var tabbed = layouts.some(function(layout) { return layout && layout.kind === "tabbed" })
+  if (layouts.length > 0 && !tabbed) layouts.push({ id: "tabbed", name: "Tabbed", kind: "tabbed" })
   return out
 }
 
@@ -2802,7 +2813,7 @@ function drawnLayout(layout, place, windowCount) {
   var spec = normalizeLayout(layout)
   var base = totalCells(spec.cells)
   var n = Math.min(MAX_SLOTS, Math.round(Number(windowCount) || 0))
-  if (spec.kind === "grid" || n <= base) return spec
+  if (spec.kind !== "ratio" || n <= base) return spec
   var at = placeAddresses(spec, n)[place - 1]
   var stack = spec.overflow === "extend" ? -1 : (spec.overflow === "first" ? 0 : spec.weights.length - 1)
   if (!at || (place <= base && at.slot !== stack)) return spec
@@ -2816,7 +2827,7 @@ function drawnLayout(layout, place, windowCount) {
 
 // Where a place is in the tree, or null for a number without a place.
 function placeAddress(spec, place) {
-  if (spec.kind === "grid") return null
+  if (spec.kind !== "ratio") return null
   return placeAddresses(spec, totalCells(spec.cells))[Math.round(Number(place)) - 1] || null
 }
 
@@ -2898,7 +2909,7 @@ function removePlace(layout, place) {
 // neighbours that take the least room, so one is the way back from the other.
 function steppedShape(layout, step) {
   var spec = normalizeLayout(layout)
-  if (spec.kind === "grid") return null
+  if (spec.kind !== "ratio") return null
   var w = spec.weights
   var slots = placeTree(spec)
   var widest = w.indexOf(Math.max.apply(null, w))
@@ -2928,7 +2939,7 @@ function placeActions(layout, place) {
   var spec = normalizeLayout(layout)
   var total = totalCells(spec.cells)
   var at = placeAddress(spec, place)
-  var out = { split: spec.kind !== "grid" && total < MAX_SLOTS, merge: false, remove: "" }
+  var out = { split: spec.kind === "ratio" && total < MAX_SLOTS, merge: false, remove: "" }
   if (at === null || total < 2) return out
   out.merge = totalCells([spec.cells[at.slot]]) > 1
   out.remove = out.merge ? "place" : (spec.orientation === "rows" ? "row" : "column")
@@ -2983,7 +2994,7 @@ function changesShape(layout, shape) {
 function dropDirections(layout, place) {
   var spec = normalizeLayout(layout)
   var addresses = placeAddresses(spec, totalCells(spec.cells))
-  if (spec.kind === "grid" || addresses[Math.round(Number(place)) - 1] === undefined) return {}
+  if (spec.kind !== "ratio" || addresses[Math.round(Number(place)) - 1] === undefined) return {}
   return { left: true, right: true, top: true, bottom: true }
 }
 
@@ -3556,6 +3567,7 @@ var LUA_RUNTIME = [
   'end',
   '',
   'function W.group_app(ws, class)',
+  '  if W.is_tabbed and W.is_tabbed(ws) then return end',
   '  if not W.groups[ws] or not W.groups[ws][class] or W.grouping then return end',
   '  if not hl.dsp.group or type(hl.dsp.group.toggle) ~= "function" then return end',
   '  W.grouping = true',
@@ -3588,9 +3600,78 @@ var LUA_RUNTIME = [
   'end',
   '',
   'function W.restore_groups()',
+  '  W.restore_tabbed()',
   '  for ws, classes in pairs(W.groups) do',
   '    for class in pairs(classes) do W.group_app(ws, class) end',
   '  end',
+  'end',
+  '',
+  '-- A workspace-wide group can contain different apps. Change group membership',
+  '-- outside recalculate: group:add itself triggers a layout recalculation.',
+  'function W.is_tabbed(ws)',
+  '  local live = hl.get_workspace(ws)',
+  '  local layout = live and live.tiled_layout or ""',
+  '  local prefix = "lua:omarchy-wsl-"',
+  '  local spec = layout:sub(1, #prefix) == prefix and W.specs[layout:sub(#prefix + 1)]',
+  '  return spec and spec.kind == "tabbed" or false',
+  'end',
+  '',
+  'function W.restore_tabbed()',
+  '  if W.grouping or not hl.get_windows or not hl.get_workspace then return end',
+  '  if not hl.dsp.group or type(hl.dsp.group.toggle) ~= "function" then return end',
+  '  W.grouping = true',
+  '  local ok, err = pcall(function()',
+  '    local workspaces = {}',
+  '    local focused = hl.get_active_window and hl.get_active_window()',
+  '    for _, win in ipairs(hl.get_windows()) do',
+  '      local ws = workspace_key(win.workspace)',
+  '      local group = win.group',
+  '      if win.mapped and not win.floating and ws and W.is_tabbed(ws)',
+  '          and not (group and (group.locked or group.denied)) then',
+  '        workspaces[ws] = workspaces[ws] or {}',
+  '        table.insert(workspaces[ws], win)',
+  '      end',
+  '    end',
+  '    for _, windows in pairs(workspaces) do',
+  '      local group, active = nil, nil',
+  '      for _, win in ipairs(windows) do',
+  '        if win == focused then active = win end',
+  '        if not group and win.group then group = win.group end',
+  '      end',
+  '      if active and active.group then group = active.group end',
+  '      if not group then',
+  '        local first = active or windows[1]',
+  '        hl.dispatch(hl.dsp.group.toggle({ window = first }))',
+  '        group = first.group',
+  '      end',
+  '      if group then',
+  '        local current = active or group.current',
+  '        for _, win in ipairs(windows) do',
+  '          -- Hyprland can refuse a barred window or a global group lock.',
+  '          -- Keep that target tiled separately and continue with the others.',
+  '          if win.group ~= group then pcall(function() group:add(win) end) end',
+  '        end',
+  '        if current and group.current ~= current then',
+  '          for index, member in ipairs(group.members) do',
+  '            if member == current then',
+  '              hl.dispatch(hl.dsp.group.active({ window = current, index = index }))',
+  '              break',
+  '            end',
+  '          end',
+  '        end',
+  '      end',
+  '    end',
+  '  end)',
+  '  W.grouping = false',
+  '  if not ok then error(err, 0) end',
+  'end',
+  '',
+  'function W.schedule_tabbed()',
+  '  if W.grouping or W.tabbed_timer or not hl.timer then return end',
+  '  W.tabbed_timer = hl.timer(function()',
+  '    W.tabbed_timer = nil',
+  '    W.restore_tabbed()',
+  '  end, { timeout = 1, type = "oneshot" })',
   'end',
   '',
   'function W.start_groups()',
@@ -3598,11 +3679,13 @@ var LUA_RUNTIME = [
   '    pcall(function() subscription:remove() end)',
   '  end',
   '  W.group_subscriptions = {}',
-  '  if next(W.groups) and type(hl.on) == "function" then',
+  '  if type(hl.on) == "function" then',
   '    local function opened(win)',
   '      if win and win.workspace then W.group_app(workspace_key(win.workspace), win.class) end',
+  '      W.schedule_tabbed()',
   '    end',
-  '    W.group_subscriptions = { hl.on("window.open", opened), hl.on("window.class", opened) }',
+  '    W.group_subscriptions = { hl.on("window.open", opened), hl.on("window.class", opened),',
+  '      hl.on("window.move_to_workspace", W.schedule_tabbed) }',
   '  end',
   '  W.restore_groups()',
   'end',
@@ -3861,6 +3944,7 @@ var LUA_RUNTIME = [
   '  if n == 0 then return end',
   '  local spec = W.specs[id]',
   '  if not spec then return end',
+  '  if spec.kind == "tabbed" then W.schedule_tabbed() end',
   '  local a = ctx.area',
   '  local rects = W.rects(spec, n)',
   '  local pick = W.assign(ctx.targets, n)',
@@ -4513,7 +4597,7 @@ function stateJson(config, workspaceMonitors, liveWorkspaceIds, monitorBlocks, c
       orientation: each.orientation,
       weights: each.weights,
       cells: each.cells,
-      numbers: each.kind === "grid" ? [] : placeNumbers(each),
+      numbers: each.kind === "ratio" ? placeNumbers(each) : [],
       places: totalCells(each.cells),
       catches: catchEntries(normalized, each.id)
     })

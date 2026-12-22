@@ -97,6 +97,15 @@ workspace gets a copy with the name `Custom`, and you can rename the copy. When
 you change a layout of your own, it changes on each workspace that uses it. Make
 a copy first to change one workspace only.
 
+### Tabs for a full workspace
+
+**Tabbed** puts all windows of a workspace into 1 tab group, also windows of
+different apps. A window that opens on the workspace later becomes a tab too.
+
+```sh
+omarchy-shell workspace-layout set 5 tabbed
+```
+
 ### Canvas
 
 The canvas shows the layout in the shape of your monitor. A place with a window
