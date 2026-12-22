@@ -191,7 +191,7 @@ Established by probing 0.56.2 and 0.57.2. The Lua stubs are at
 - No event tells about `Super + G`. The window gets `window.update_rules`.
 - Hyprland can float every window of a workspace through Omarchy's
   `o.workspace_mode`. The tiled layout stays as it was, so a claim has to end that
-  mode first. `end_floating` in the runtime reads the files that Omarchy reads.
+  mode first. `omarchy_mode` in the runtime reads the files that Omarchy reads.
 
 - `hl.layout.register(name, { recalculate, layout_msg })` — the layout is then
   referenced as `lua:name`. Without the `lua:` prefix, Hyprland silently falls
@@ -381,9 +381,18 @@ Version 1 of the document had no word for this. It stored `dwindle` as the defau
 and that replaced the default layout of Omarchy on every workspace.
 `upgradedConfig` turns an unmarked `dwindle` default into `hyprland`.
 
-The runtime records the layout that a workspace had before the claim in `W.owned`.
-`W.let_go` puts it back, unless somebody else set another one. A swap trades the
-entries of the two numbers. Fields such as `monitor` in the rule stay as they are.
+`W.let_go` gives a workspace what a reload of Hyprland gives it, unless somebody else
+set another layout. `omarchy_layout` reads the files of `Super + L` for that, and
+`set_floating` floats the windows again. A layout from another rule of the user is
+not in these files, so `layout_before` records it in `W.owned` at the claim. A swap
+trades the entries of the two numbers. Fields such as `monitor` in the rule stay as
+they are.
+
+Releases before 1.5 gave a rule to each numbered workspace, and kept no record of it.
+An update does not restart Hyprland, so these rules are still there. A key in
+`W.rules` without one in `W.owned` is such a rule, and `W.finish_workspaces` lets go
+of it. The Lua state of the tests has no files of `Super + L`. Pass a folder to
+`runLua`, or use `withOmarchyModes`.
 
 Live ids connect name changes within a session. The document uses names. A swap of
 names changes the keys in all profiles together. While two workspaces have the same

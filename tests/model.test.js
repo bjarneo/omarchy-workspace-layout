@@ -33,8 +33,11 @@ function lua_prelude() {
   ].join("\n")
 }
 
-function runLua(source) {
-  const result = childProcess.spawnSync("lua", ["-"], { input: source, encoding: "utf8" })
+// The runtime reads the files of Super+L. `state` is the folder that has them, and
+// without one there are none. The tests never read the files of this machine.
+function runLua(source, state) {
+  const result = childProcess.spawnSync("lua", ["-"], { input: source, encoding: "utf8",
+    env: Object.assign({}, process.env, { XDG_STATE_HOME: state || "/nonexistent" }) })
   if (result.error) throw result.error
   if (result.status !== 0) throw new Error(`lua exited ${result.status}: ${result.stderr}`)
   return result.stdout
@@ -4545,36 +4548,81 @@ test("a numbered workspace gets its own layout back when the plugin lets go", { 
   assert.equal(output.trim().split(/\s+/).join(" "), "scrolling master master nil")
 })
 
-test("a layout tiles a workspace again that Omarchy floats", { skip: !luaAvailable }, () => {
+// Writes the files of Super+L: { 2: "floating", default: "scrolling" }.
+function withOmarchyModes(modes, work) {
   const state = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "wsl-state-"))
+  const dir = path.join(state, "omarchy", "workspace-layouts")
+  fs.mkdirSync(dir, { recursive: true })
+  for (const [name, mode] of Object.entries(modes)) {
+    const spec = name === "default" ? `default = "${mode}"` : `workspace = "${name}", mode = "${mode}"`
+    fs.writeFileSync(path.join(dir, name + ".lua"), `o.workspace_mode({ ${spec} })\n`)
+  }
   try {
-    const dir = path.join(state, "omarchy", "workspace-layouts")
-    fs.mkdirSync(dir, { recursive: true })
-    const save = (name, text) => fs.writeFileSync(path.join(dir, name + ".lua"), text)
-    const config = Model.defaultConfig()
-    config.profiles[0].assignments = { 2: "focus", 3: "focus", 4: "focus" }
-    const claim = (twice, released = []) => {
-      const lua = Model.evalPayload(Model.generateLua(config, [2, 3, 4]))
-      const source = [lua_prelude(), "MODES = {}",
-        "o = { workspace_mode = function(spec) MODES[#MODES + 1] = spec.workspace .. '=' .. spec.mode end }",
-        lua, Model.letGoLua(released), twice ? lua : "", "table.sort(MODES); print(table.concat(MODES, ' '))"].join("\n")
-      const run = childProcess.spawnSync("lua", ["-"], { input: source, encoding: "utf8",
-        env: Object.assign({}, process.env, { XDG_STATE_HOME: state }) })
-      assert.equal(run.status, 0, run.stderr)
-      return run.stdout.trim()
-    }
-    save("2", 'o.workspace_mode({ workspace = "2", mode = "floating" })\n')
-    save("3", 'o.workspace_mode({ workspace = "3", mode = "scrolling" })\n')
-    // Once, when the claim is new. A later sync leaves the windows alone.
-    assert.equal(claim(true), "2=dwindle")
-    // Super+L took the workspace in between, so this is a new claim.
-    assert.equal(claim(true, ["2"]), "2=dwindle 2=dwindle")
-    // Omarchy can also float every workspace that has no mode of its own.
-    save("default", 'o.workspace_mode({ default = "floating" })\n')
-    assert.equal(claim(false), "2=dwindle 4=dwindle")
+    return work(state)
   } finally {
     fs.rmSync(state, { recursive: true, force: true })
   }
+}
+
+test("a layout tiles a workspace again that Omarchy floats", { skip: !luaAvailable }, () => {
+  const config = Model.defaultConfig()
+  config.profiles[0].assignments = { 2: "focus", 3: "focus", 4: "focus" }
+  const lua = Model.evalPayload(Model.generateLua(config, [2, 3, 4]))
+  const free = Model.evalPayload(Model.generateLua(Model.defaultConfig(), [2, 3, 4]))
+  const claim = (modes, ...steps) => withOmarchyModes(modes, (state) => runLua([lua_prelude(), "MODES = {}",
+    "o = { workspace_mode = function(spec) MODES[#MODES + 1] = spec.workspace .. '=' .. spec.mode end }",
+    ...steps, "table.sort(MODES); print(table.concat(MODES, ' '))"].join("\n"), state).trim())
+  const modes = { 2: "floating", 3: "scrolling" }
+  // Once, when the claim is new. A later sync leaves the windows alone.
+  assert.equal(claim(modes, lua, lua), "2=dwindle")
+  // The plugin lets go, so the workspace floats again. The next claim is new.
+  assert.equal(claim(modes, lua, lua, free), "2=dwindle 2=floating")
+  assert.equal(claim(modes, lua, Model.letGoLua(["2"]), lua), "2=dwindle 2=dwindle 2=floating")
+  // Omarchy can also float every workspace that has no mode of its own.
+  assert.equal(claim({ ...modes, default: "floating" }, lua), "2=dwindle 4=dwindle")
+  assert.equal(claim({ ...modes, default: "floating" }, lua, free), "2=dwindle 2=floating 4=dwindle 4=floating")
+  // Super+L chose another layout in the meantime. It did not float the windows.
+  assert.equal(claim(modes, lua, "hl.get_workspace = function(ws) return { id = 2, tiled_layout = 'scrolling' } end",
+    Model.letGoLua(["2"])), "2=dwindle")
+})
+
+test("Omarchy gets a workspace back with the mode that Super+L saved", { skip: !luaAvailable }, () => {
+  const live = (layouts) => ["RULES, LIVE = {}, {}",
+    ...Object.entries(layouts).map(([ws, layout]) => `LIVE['${ws}'] = { id = ${ws}, name = '${ws}', tiled_layout = '${layout}' }`),
+    "hl.get_config = function() return 'dwindle' end",
+    "hl.get_workspace = function(ws) return LIVE[ws] end",
+    "hl.workspace_rule = function(spec) RULES[spec.workspace] = spec.layout end"]
+  const print = "local out = {}; for ws, layout in pairs(RULES) do out[#out + 1] = ws .. '=' .. layout end; " +
+    "table.sort(out); print(table.concat(out, ' '))"
+  const claimed = Model.defaultConfig()
+  claimed.profiles[0].assignments = { 2: "master", 5: "focus" }
+  const lua = Model.evalPayload(Model.generateLua(claimed, [1, 2, 3, 4, 5]))
+  const free = Model.evalPayload(Model.generateLua(Model.defaultConfig(), [1, 2, 3, 4, 5]))
+  const modes = { 1: "scrolling", 2: "scrolling", 4: "floating", default: "floating" }
+
+  // Release 1.4 runs in this Hyprland. It gave each number a rule, without a record.
+  const old = "_G.__omarchy_wsl = { registered = {}, rules = { ['1'] = {}, ['2'] = {}, ['3'] = {}, ['4'] = {} } }"
+  const open = live({ 1: "dwindle", 2: "dwindle", 3: "dwindle", 4: "dwindle" })
+  withOmarchyModes(modes, (state) => {
+    // At once, and not with the next reload. Workspace 2 has a layout from the user.
+    assert.equal(runLua([lua_prelude(), ...open, old, lua, print].join("\n"), state).trim(),
+      "1=scrolling 2=master 3=dwindle 4=dwindle 5=lua:omarchy-wsl-focus")
+    // One time only. Omarchy can change the layout of a workspace that is free.
+    assert.equal(runLua([lua_prelude(), ...open, old, lua, "RULES = {}", lua, print].join("\n"), state).trim(),
+      "2=master 5=lua:omarchy-wsl-focus")
+    assert.equal(runLua([lua_prelude(), ...open, old, lua, "LIVE['2'].tiled_layout = 'master'", free, print].join("\n"), state).trim(),
+      "1=scrolling 2=scrolling 3=dwindle 4=dwindle 5=dwindle")
+    // A reload makes a new Lua state, and the workspace still shows the claimed layout.
+    assert.equal(runLua([lua_prelude(), ...live({ 2: "master", 5: "lua:omarchy-wsl-focus" }), lua, free, print].join("\n"), state).trim(),
+      "2=scrolling 5=dwindle")
+    // A rule from the Hyprland config of the user is not in the files of Omarchy.
+    assert.equal(runLua([lua_prelude(), ...live({ 5: "monocle" }), lua, "LIVE['5'].tiled_layout = 'lua:omarchy-wsl-focus'",
+      free, print].join("\n"), state).trim(), "2=scrolling 5=monocle")
+    // The pick in the panel deleted the file, so the default of Omarchy is next.
+    assert.equal(runLua([lua_prelude(), ...live({ 1: "scrolling", 2: "scrolling" }), lua,
+      `os.remove("${state}/omarchy/workspace-layouts/2.lua")`, "LIVE['2'].tiled_layout = 'master'", free, print].join("\n"), state).trim(),
+      "2=dwindle 5=dwindle")
+  })
 })
 
 test("a named workspace release restores its previous layout without replacing a foreign choice", { skip: !luaAvailable }, () => {

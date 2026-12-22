@@ -43,6 +43,8 @@
   monitor 10 of them.
 - Several copies of the plugin no longer send the same change to Hyprland. With 2
   monitors, an old layout could come back.
+- A workspace that you give back to Omarchy gets the layout from `Super + L` at
+  once. If Omarchy floats the workspace, its windows float again.
 - An app that has a place opens there, also when a tab group has the focus. A tab
   group keeps its place when another tab comes to the front.
 - An app that gets another workspace no longer takes the other tabs along.

@@ -137,7 +137,8 @@ $ omarchy-shell workspace-layout reset 3
 workspace 3 handed back to Omarchy
 ```
 
-The workspace gets the layout that it had before, also when it has a name.
+The workspace gets the layout of Omarchy at once. If Omarchy floats the
+workspace, its windows float again.
 
 ### `swap <a> <b>`
 
