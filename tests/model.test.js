@@ -288,6 +288,25 @@ super_g(b)
 assert(a.group == b.group and c.group == b.group and d.group == b.group and #b.group.members == 4)
 assert(b.group.current == b)
 `)
+  // The tabs of a place. No layout of this plugin runs there.
+  runLua(`${tabsPrelude()}
+${tabLines(sharedPins)}
+local browser, notes, mail = window("browser", mail5), window("notes", mail5), window("mail", mail5)
+W.start_groups()
+settle()
+local function super_g(win)
+  hl.dispatch(hl.dsp.group.toggle({ window = win }))
+  callbacks["window.update_rules"](win)
+  settle()
+end
+assert(browser.group and browser.group == notes.group)
+super_g(browser)
+assert(not browser.group and not notes.group)
+super_g(notes)
+assert(notes.group and browser.group == notes.group)
+callbacks["window.update_rules"](mail)
+assert(#timers == 0, "an app without tabs starts nothing")
+`)
 })
 
 test("another layout shows the windows of a tabbed workspace side by side", { skip: !luaAvailable }, () => {
@@ -424,6 +443,23 @@ local free = window("free", mail5)
 local own = group({ free, window("mail", mail5) })
 W.restore_groups()
 assert(#own.members == 2)
+`)
+  // A workspace without tabs in the document. The group is the work of the user.
+  runLua(`${tabsPrelude()}
+${tabLines({ mail: { workspace: 5, slots: [2] }, calc: { workspace: 5, slots: [] } })}
+W.start_groups()
+local own = group({ window("term", mail5), window("editor", mail5) })
+local function open(class)
+  local win = window(class, mail5)
+  own:add(win)
+  callbacks["window.open"](win)
+  return win
+end
+assert(not open("mail").group, "it has a place")
+assert(open("calc").group == own, "any place is also this one")
+assert(open("guest").group == own)
+own:add(window("mail", mail5))
+assert(open("mail").group == own, "the user put this app in the group")
 `)
 })
 
