@@ -84,6 +84,7 @@ workspaces. Then click a layout.
 - `Dwindle`, `Master`, `Scroll` and `Monocle` are the layouts of Hyprland.
 - `Even`, `Focus`, `Main`, `Main right`, `Golden`, `Thirds`, `Wide centre`,
   `Stacked` and `Grid` come with the plugin.
+- `Tabbed` puts all windows of the workspace in one tab group. See [Tabs](#tabs).
 - `New` makes an even layout that you change on the canvas.
 - `Capture` makes a layout from the windows on the workspace. The windows stay
   where they are, and each app keeps its place.
@@ -96,15 +97,6 @@ A layout that comes with the plugin never changes. When you change one, the
 workspace gets a copy with the name `Custom`, and you can rename the copy. When
 you change a layout of your own, it changes on each workspace that uses it. Make
 a copy first to change one workspace only.
-
-### Tabs for a full workspace
-
-**Tabbed** puts all windows of a workspace into 1 tab group, also windows of
-different apps. A window that opens on the workspace later becomes a tab too.
-
-```sh
-omarchy-shell workspace-layout set 5 tabbed
-```
 
 ### Canvas
 
@@ -190,13 +182,34 @@ omarchy-shell workspace-layout pincommand chromium-personal 5 1 \
   'chromium --user-data-dir="$HOME/.local/share/chromium-personal" --class=chromium-personal'
 ```
 
-**Tabs.** Click the pencil beside an app and set `Tabs` to open 2 to 32 windows
-as one tab group in one place.
-
 **Review.** Older versions of this plugin saved the command of an app without a
 review. If the plugin cannot build such a command again from the installed app,
 it does not run the command. The app shows `Review` in the list. Click it, read
 the command, and then allow it or clear it.
+
+### Tabs
+
+`Tabbed` puts all windows of a workspace in one tab group, also the windows that
+open there later. When you pick another layout, the windows stand side by side
+again.
+
+To use tabs in one part of the screen, click a place on the canvas and turn on
+`Open as tabs`. The apps of that place then share one tab group. An app that you
+add to the place later is one more tab. To open more than one window of an app as
+tabs, click the pencil beside the app and set `Tabs`. The limit is 32.
+
+Omarchy has the keys for tabs:
+
+| Key | Result |
+| --- | --- |
+| `Super + Alt + Tab` | Go to the next tab |
+| `Super + Alt + 1` to `5` | Go to a tab by its number |
+| `Super + Alt + G` | Take a window out of the tabs. It stays out |
+| `Super + G` | Take all tabs apart. Press it again to bring them back |
+
+Hyprland moves a tab group as a whole. To move one window to another workspace,
+take it out of the tabs first. A floating window and a locked group never become
+tabs.
 
 ### Profiles
 
@@ -301,6 +314,8 @@ A layout:
 - `cells` says how each column is cut. This example has a full column, and a
   column with a top half and a bottom half. The bottom half has 2 parts.
   `"cells": [1, 2]` is a short form for equal parts.
+- `"kind": "grid"` and `"kind": "tabbed"` make the other 2 kinds of layout. They
+  have no sizes.
 - `numbers` are the place numbers, column by column. Leave it out to start with
   the widest column. `"fill": "order"` counts from the left.
 - `overflow` is `last`, `first` or `extend`. `underfill` is `hold` or `rescale`.
@@ -332,6 +347,8 @@ A profile:
 - `pins` sends an app to a workspace, and `slots` lists its places. `entry` is
   the id of the desktop entry that opens the app. The plugin runs `command` only
   with `"reviewed": true`, so read a command before you copy it from someone.
+  `group` is the number of windows that the app opens as tabs. Apps with a
+  `group` in the same place share one tab group.
 - `catches` keeps a place for an app in a layout.
 - `autostart` lists the workspaces that open their apps at login.
 - `"manageNamed": true` gives the `fallback` layout to named workspaces too.

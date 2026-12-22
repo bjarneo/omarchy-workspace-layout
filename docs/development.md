@@ -176,6 +176,19 @@ Established by probing 0.56.2 and 0.57.2. The Lua stubs are at
 - `layout = ""` in a workspace rule means dwindle. It does not mean "the default".
 - `hl.dsp.window.swap({ window = …, target = … })` trades two windows on a Lua
   layout. Both take `"address:0x…"`.
+- **`group:add(win)` puts the window in front, and the old one loses the focus.**
+  Nothing gives it back, not even `group.active`. `change_groups` in the runtime
+  does. `hl.dsp.focus` also moves the pointer, so the pointer goes back too.
+- **A move of one tab to another workspace moves the full group.** So does a float.
+  `gatherAppLua` takes the app out of the group first.
+- **A new window is a tab of the group that has the focus.** That is
+  `group.auto_group`, and it comes before the `window.open` event.
+  `W.leave_strangers` takes an app out that has a place of its own.
+- `ctx.targets[i].window` is the tab in front. `W.assign` looks at all members of
+  the group, or the group moves when another tab comes to the front.
+- The fields of a group are read-only. `hl.dsp.group.active({ window, index })`
+  brings a tab to the front, also on a hidden workspace, and takes no focus there.
+- No event tells about `Super + G`. The window gets `window.update_rules`.
 - Hyprland can float every window of a workspace through Omarchy's
   `o.workspace_mode`. The tiled layout stays as it was, so a claim has to end that
   mode first. `end_floating` in the runtime reads the files that Omarchy reads.
@@ -378,26 +391,36 @@ name for a moment, the last clear map stays in use.
 
 ## App launches and tab groups
 
-The `tabbed` layout kind is a workspace-wide grouping policy. Geometry still
-operates on Hyprland targets: normally one group fills the area, while protected
-groups or windows refused by Hyprland get separate non-overlapping places.
-`W.restore_tabbed` resolves the live Lua `tiled_layout`, so a delayed callback
-cannot group a workspace that has since changed layouts. It takes precedence
-over per-app restoration on that workspace, allowing mixed-class tabs.
+**One function puts windows in a tab group, and one takes them out.** Windows of a
+workspace with the same tab key are one group. `generateLua` writes the key of each
+app with `W.set_group`: the number of its first place, its own match when it has no
+place, or `false` for an app without tabs on a workspace where other apps have them.
+On a workspace with a `tabbed` layout the key is `ALL`. `W.join_tabs` makes the
+group. `W.start_groups` compares the keys with the ones of the last file, and
+`W.leave_tabs` takes out the apps that lost theirs. So each edit of the document
+moves the open windows too, and the panel does not have to.
 
-Recalculation only schedules a one-shot callback: changing group membership
-inside `recalculate` would re-enter the layout. Opens and workspace moves also
-schedule reconciliation, covering fullscreen and background workspaces. Reapply
-replaces event subscriptions; pending callbacks read the latest specs. Group
-properties are read-only: restore the selected member with `group.active`, not
-by assigning `group.current`. Leaving Tabbed stops collecting windows but does
-not dissolve a user's group.
+**A group changes only in a timer or an event.** `group:add` starts the layout again,
+so a layout callback must not call it. `W.schedule_tabs` waits 1 ms, and `W.grouping`
+stops the callbacks that a change starts itself. `W.is_tabbed` asks Hyprland for the
+layout that runs, because `Super + L` can replace it before the plugin knows, and
+because a rule takes effect only after the eval returns.
+
+**A window that the user takes out stays out.** `W.collected` remembers which windows
+had a chance to join. A window that floats, closes or leaves is forgotten. When all
+of them are out, the user pressed `Super + G`, and the next group brings them all
+back. A reload of Hyprland clears this memory. It uses `stable_id`, because a new
+window can get the address of a closed one.
+
+**A group of the user stays as it is.** That is a locked group, a group that refuses
+windows, and a group with apps of 2 keys. A group that also has an app without a key
+takes new windows, but its windows do not move to another group.
 
 Follow applies to an explicit panel or CLI request once. Every resulting window
 uses silent placement. Login and unrelated launches cannot consume a focus exemption.
 The runtime disables the old follow callback during an upgrade.
 
-`group` is the number of windows to restore, from 1 to 32. It uses one slot.
+`group` is the number of windows to open as tabs, from 1 to 32. It uses one slot.
 Canvas counts use layout targets. Launch counts use individual windows, with
 floating dialogs excluded for group pins.
 
@@ -412,8 +435,7 @@ its own eval after the sync, because a rule change takes effect after the eval
 returns.
 
 Hyprland already provides one layout target per group. Keep the geometry engine
-independent of client-list member counts. Group restore uses `HL.Group:add` and
-preserves mixed-class and locked groups. `hl.on` returns a subscription with a
+independent of client-list member counts. `hl.on` returns a subscription with a
 `remove()` method. Reapply replaces the plugin's group subscriptions.
 
 Terminal classes use a short hash for named workspaces. A new launch does not use a

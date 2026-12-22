@@ -117,22 +117,15 @@ profile work
 
 Gives a layout to one workspace. Use the id from `layouts`.
 
-`tabbed` collects the workspace's tiled windows into one native tab group,
-including windows opened or moved there later. It supports different apps in the
-same group. Floating windows and protected groups remain separate. Selecting a
-different layout stops collecting windows; use `Super+G` to dissolve the group.
-
-```sh
-omarchy-shell workspace-layout set 5 tabbed
-```
-
 ```
 $ omarchy-shell workspace-layout set 3 wide-centre
 workspace 3 uses wide-centre
 ```
 
 `dwindle`, `master`, `scrolling` and `monocle` are the layouts of Hyprland.
-`hyprland` leaves the workspace to Omarchy.
+`hyprland` leaves the workspace to Omarchy. `tabbed` puts all windows of the
+workspace in one tab group. The [README](../README.md#tabs) has the keys for the
+tabs.
 
 ### `reset <workspace>`
 
@@ -196,13 +189,25 @@ empty command, `""`, means that the launcher of the installed app opens it.
 
 ### `group <app> <workspace> <count>`
 
-Opens an app as one tab group in its first place. The count is 1 to 32 windows.
-`0` ends that and takes the group apart. A group with other apps in it stays as
-it is.
+Opens an app as tabs in its first place. The count is 1 to 32 windows. With `0`,
+the app uses separate windows again, and its open windows leave the tabs.
+
+```
+$ omarchy-shell workspace-layout group chromium-work 2 4
+chromium-work opens 4 windows as tabs
+
+$ omarchy-shell workspace-layout group chromium-work 2 0
+chromium-work uses separate windows
+```
+
+Apps with tabs in the same place share one tab group. This example puts two apps
+in place 2 of workspace 3:
 
 ```sh
-omarchy-shell workspace-layout group chromium-work 2 4
-omarchy-shell workspace-layout group chromium-work 2 0
+omarchy-shell workspace-layout pin chromium 3 2
+omarchy-shell workspace-layout pin obsidian 3 2
+omarchy-shell workspace-layout group chromium 3 1
+omarchy-shell workspace-layout group obsidian 3 1
 ```
 
 It needs Hyprland 0.56 or newer.
@@ -234,8 +239,8 @@ have no places, so they cannot keep one.
 ### `capture <workspace>`
 
 Makes a layout from the windows on a workspace and gives it to that workspace.
-The windows stay where they are, and each app keeps its place. A tab group of one
-app counts as one place.
+The windows stay where they are, and each app keeps its place. A tab group is one
+place, and its apps open as tabs there again.
 
 ```
 $ omarchy-shell workspace-layout capture 9

@@ -15,6 +15,9 @@
   moved only apps with a fixed place.
 - `Capture` keeps each window where it is, also when the windows are in
   `Dwindle`. Before, it could read only columns with rows in them.
+- `Tabbed` puts all windows of a workspace in one tab group, also the windows
+  that open there later.
+- `Open as tabs` does the same for the apps of one place.
 - `Monocle`, the fourth layout of Hyprland, is in the list.
 - `Omarchy` is a layout in the list. It means that the plugin leaves the
   workspace alone.
@@ -40,6 +43,9 @@
   monitor 10 of them.
 - Several copies of the plugin no longer send the same change to Hyprland. With 2
   monitors, an old layout could come back.
+- An app that has a place opens there, also when a tab group has the focus. A tab
+  group keeps its place when another tab comes to the front.
+- An app that gets another workspace no longer takes the other tabs along.
 - The panel keeps the keyboard when a layout changes. Before, the text that you
   typed next went to a window.
 - A restart of the shell no longer leaves an `inotifywait` process behind.
@@ -71,6 +77,7 @@
 
 - Decide how a workspace splits its screen: drag a divider, and the windows move.
 - Use columns, rows or a grid, with up to 8 places.
+- Put all windows of a workspace in one tab group.
 - Cut a column into rows, and a row into columns again.
 - Snap to halves, thirds, quarters, fifths and the golden ratio. Hold `Shift` for
   any size.
@@ -97,7 +104,7 @@
 - Open all apps of a workspace with one button, or at login.
 - Open terminal apps such as `nvim` in your terminal, with a place of their own.
 - Use a command of your own, for example for two profiles of one browser.
-- Restore up to 32 windows of an app as one tab group.
+- Open the apps of a place as one tab group, with up to 32 windows of each app.
 
 **Profiles, command line and files**
 
