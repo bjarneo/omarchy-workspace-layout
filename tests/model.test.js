@@ -3224,7 +3224,7 @@ test("the panel holds the keyboard while a command changes the windows", () => {
   // Hyprland gives the keyboard to a window when the visible workspace gets
   // another layout. What the user types next went to that window.
   const read = (name) => fs.readFileSync(path.join(__dirname, "..", name), "utf8")
-  assert.match(read("HyprlandSync.qml"), /readonly property bool busy: workspaceRead\.running \|\| syncProcess\.running\s*\|\| gatherProcess\.running \|\| swapProcess\.running/)
+  assert.match(read("HyprlandSync.qml"), /readonly property bool busy: workspaceRead\.running \|\| holdTimer\.running \|\| syncProcess\.running\s*\|\| gatherProcess\.running \|\| swapProcess\.running/)
   assert.match(read("Panel.qml"), /onBusyChanged: root\.holdKeyboard\(busy\)\s*onRan: root\.holdKeyboard\(false\)/)
   // The panel can be open in one copy while another one runs the command.
   assert.match(read("HyprlandSync.qml"), /Shared\.tell\("noteRun", true\)/)
@@ -3745,6 +3745,7 @@ function syncFixture(shared = qmlLibrary("Shared.js", SHARED), rank = 1) {
     get liveWorkspaceMonitors() { return Model.mergeMonitorBlockOwners(this.live.monitors, this.monitorBlocks) },
     get liveWorkspaceLayouts() { return this.live.layouts },
     refreshTimer: timer(), retryTimer: timer(),
+    holdsKeyboard: false, holdTimer: { running: false, restart() { this.running = true } },
     workspacesRenamed() {}, swapFailed() {}
   }
   state.root = state
@@ -4023,6 +4024,24 @@ test("sync waits for a trustworthy config and keeps one-shot actions behind it",
   sync.syncProcess.running = false
   sync.drive()
   assert.equal(sync.gatherProcess.running, true)
+})
+
+test("the rules wait until an open panel has the keyboard", () => {
+  const sync = syncFixture()
+  sync.holdsKeyboard = true
+  sync.sync()
+  assert.deepEqual([sync.workspaceRead.running, sync.holdTimer.running], [true, true])
+  sync.workspaceRead.running = false
+  sync.acceptWorkspaces("[]")
+  sync.drive()
+  assert.equal(sync.syncProcess.running, false, "Hyprland does not know about the hold yet")
+  sync.holdTimer.running = false
+  sync.drive()
+  assert.equal(sync.syncProcess.running, true)
+
+  const closed = syncFixture()
+  closed.sync()
+  assert.equal(closed.holdTimer.running, false, "a closed panel has no keyboard to hold")
 })
 
 test("a swap drains prior actions and holds new syncs until the document follows", () => {
