@@ -17,6 +17,16 @@ var MIN_WEIGHT = 5
 // grid; the panel offers `grid` for that case.
 var MAX_SLOTS = 8
 
+// What the plugin reads at most. The shell and Hyprland both hold the whole
+// session, so no file and no reply may fill their memory. Each limit applies
+// before the content is in memory.
+var MAX_FILE_BYTES = 1024 * 1024
+var MAX_REPLY_BYTES = 4 * 1024 * 1024
+// Super+L writes one line of about 60 bytes to a file for each workspace. One
+// scan reads 1 MiB at most.
+var MAX_TOGGLE_BYTES = 4096
+var MAX_TOGGLE_FILES = 256
+
 // Cumulative divider positions that are worth landing exactly on. Thirds and
 // the golden ratio are irrational in percent terms, so a free drag would
 // otherwise settle on 33 or 62 and quietly stay wrong.
@@ -1850,6 +1860,11 @@ function parseOmarchyToggleSnapshot(text) {
 // first deletes those in `forget`, which maps a workspace to the stamp of the
 // file that was read. The stamp has nanoseconds, so a file that is written
 // again with the same content is still a new choice.
+//
+// Omarchy did not write a file above MAX_TOGGLE_BYTES, so the scan skips it. In
+// a folder with more than MAX_TOGGLE_FILES, the lowest workspace numbers count.
+// `head` limits a file that grows after `find` saw its size. A shell glob would
+// hold all names of the folder in memory, and `sort -S` does not.
 function omarchyToggleScanArgs(dir, forget) {
   var args = ["sh", "-c", [
     'dir=$1; shift; [ -d "$dir" ] && [ -r "$dir" ] || exit 1',
@@ -1857,12 +1872,12 @@ function omarchyToggleScanArgs(dir, forget) {
     'while [ $# -ge 2 ]; do',
     '  [ "$(stamp "$dir/$1.lua")" = "$2" ] && rm -f -- "$dir/$1.lua"; shift 2',
     'done',
-    'for file in "$dir"/*.lua; do',
-    '  [ -f "$file" ] || continue',
-    "  id=${file##*/}; id=${id%.lua}; case $id in ''|*[!0-9]*) continue;; esac",
-    '  stamp=$(stamp "$file") || continue',
-    '  content=$(cat -- "$file") || continue',
-    "  printf '\\036%s\\037%s\\037%s\\n' \"$id\" \"$stamp\" \"$content\"",
+    'find -L "$dir" -mindepth 1 -maxdepth 1 -name "[0-9]*.lua" ! -name "*[!0-9]*.lua" -type f \\',
+    '  -size -' + (MAX_TOGGLE_BYTES + 1) + 'c -printf "%f\\n" 2>/dev/null |',
+    'LC_ALL=C sort -n -S 1M | head -n ' + MAX_TOGGLE_FILES + ' | while IFS= read -r name; do',
+    '  stamp=$(stamp "$dir/$name") || continue',
+    '  content=$(head -c ' + MAX_TOGGLE_BYTES + ' -- "$dir/$name") || continue',
+    "  printf '\\036%s\\037%s\\037%s\\n' \"${name%.lua}\" \"$stamp\" \"$content\"",
     'done; exit 0'
   ].join("\n"), "workspace-layout-toggles", String(dir)]
   for (var key in (forget || {})) args.push(String(key), String(forget[key]))
@@ -4182,8 +4197,10 @@ var LUA_RUNTIME = [
   '  local function read(name, key)',
   '    local file = io.open(state .. "/omarchy/workspace-layouts/" .. name .. ".lua", "r")',
   '    if not file then return nil end',
-  '    local text = file:read("a") or ""',
+  '    -- One byte above the limit is enough to see that the file is too large.',
+  '    local text = file:read(' + (MAX_TOGGLE_BYTES + 1) + ') or ""',
   '    file:close()',
+  '    if #text > ' + MAX_TOGGLE_BYTES + ' then return nil end',
   '    return text:match(key .. \' = "([%a:_-]+)"\')',
   '  end',
   '  return ws:match("^%d+$") and read(ws, "mode") or read("default", "default")',
@@ -4866,9 +4883,23 @@ function shellQuote(value) {
   return "'" + String(value).replace(/'/g, "'\\''") + "'"
 }
 
+function utf8Bytes(text) {
+  return unescape(encodeURIComponent(String(text)))
+}
+
+// The text of the document as it goes to the disk.
+function documentText(config) {
+  return JSON.stringify(config, null, 2) + "\n"
+}
+
+// The plugin has to be able to read what it writes.
+function fitsOnDisk(text) {
+  return utf8Bytes(text).length <= MAX_FILE_BYTES
+}
+
 // Compare the exact UTF-8 document read by each panel before it changes the compositor.
 function contentToken(text) {
-  var bytes = unescape(encodeURIComponent(String(text)))
+  var bytes = utf8Bytes(text)
   var hash = 2166136261
   for (var i = 0; i < bytes.length; i++) hash = Math.imul(hash ^ bytes.charCodeAt(i), 16777619)
   var hex = (hash >>> 0).toString(16)
@@ -4885,7 +4916,7 @@ function guardConfigLua(lua, path, token) {
     "local expected = " + luaString(token),
     "local actual = 'missing'",
     "if source then",
-    "  local text = source:read('*a'); source:close()",
+    "  local text = source:read(" + (MAX_FILE_BYTES + 1) + ") or ''; source:close()",
     "  local hash = 2166136261",
     "  for i = 1, #text do hash = ((hash ~ text:byte(i)) * 16777619) & 0xffffffff end",
     "  actual = string.format('%08x', hash)",
@@ -4902,6 +4933,16 @@ function guardConfigLua(lua, path, token) {
 // off the _G table, so the extra scope changes nothing.
 function evalPayload(lua) {
   return "do\n" + String(lua) + "\nend"
+}
+
+// The command that reads `hyprctl -j` for each name, with a record separator
+// between the replies. Each window picks its own title, so the size of a reply
+// needs a limit. A reply that is cut off makes hyprctl fail, and so does the
+// command.
+function hyprctlReadArgs(names) {
+  var reads = names.map(function(name) { return "hyprctl -j " + name })
+  return ["bash", "-o", "pipefail", "-c",
+    "{ " + reads.join(" && printf '\\036' && ") + "; } | head -c " + MAX_REPLY_BYTES]
 }
 
 function hyprctlEvalArgs(lua) {
@@ -4961,6 +5002,10 @@ if (typeof module !== "undefined") {
   module.exports = {
     MIN_WEIGHT: MIN_WEIGHT,
     MAX_SLOTS: MAX_SLOTS,
+    MAX_FILE_BYTES: MAX_FILE_BYTES,
+    MAX_REPLY_BYTES: MAX_REPLY_BYTES,
+    MAX_TOGGLE_BYTES: MAX_TOGGLE_BYTES,
+    MAX_TOGGLE_FILES: MAX_TOGGLE_FILES,
     SNAP_POINTS: SNAP_POINTS,
     LUA_RUNTIME: LUA_RUNTIME,
     BUILTIN_LAYOUTS: BUILTIN_LAYOUTS,
@@ -5128,9 +5173,12 @@ if (typeof module !== "undefined") {
     generateLua: generateLua,
     livePreviewLua: livePreviewLua,
     shellQuote: shellQuote,
+    documentText: documentText,
+    fitsOnDisk: fitsOnDisk,
     contentToken: contentToken,
     guardConfigLua: guardConfigLua,
     evalPayload: evalPayload,
+    hyprctlReadArgs: hyprctlReadArgs,
     hyprctlEvalArgs: hyprctlEvalArgs,
     focusWorkspaceCommand: focusWorkspaceCommand,
     statusLine: statusLine,

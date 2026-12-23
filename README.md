@@ -294,8 +294,10 @@ o.bind("SUPER + ALT + O", "Workspace overview", "omarchy-shell workspace-layout 
 | `~/.config/hypr/hyprland.lua` | One added line that loads the generated file |
 
 The JSON file is the source of everything, and you can keep it with your
-dotfiles. The plugin repairs a wrong value. If the file is not valid JSON, the
-plugin keeps the last good version and shows an error in the panel.
+dotfiles. The plugin repairs a wrong value. If the file is not valid JSON, or has
+more than 1 MiB, the plugin keeps the last good version and shows an error in the
+panel. It does not change your file then. You can edit in the panel again when the
+file is correct.
 
 A layout:
 

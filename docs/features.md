@@ -1,5 +1,14 @@
 # Features
 
+## Version 1.5.1
+
+- The plugin has a limit for each file and each reply that it reads. A large file
+  can no longer fill the memory of the shell or of Hyprland.
+- An edit in the panel no longer replaces a config file that the plugin cannot
+  read. Before, a typing error in a hand edit could cost you the edit.
+- A drag that starts right after a click keeps its result. Before, the save of the
+  click could undo it.
+
 ## Version 1.5
 
 **What is new**

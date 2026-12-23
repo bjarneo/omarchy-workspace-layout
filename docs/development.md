@@ -14,6 +14,7 @@ documentation — read it yourself, or point a tool at it explicitly.
 | `Model.js` | All logic: geometry, config document, Lua generation. No QML — `node --test` runs it directly. |
 | `Shared.js` | What the copies of the plugin in one shell process share, and which copy leads. |
 | `ConfigStore.qml` | The JSON document on disk, normalized on every read. |
+| `LimitedFile.qml` | A `FileView` that asks for the size of the file before it loads. |
 | `HyprlandSync.qml` | Everything the plugin asks of Hyprland: syncs, app actions, swaps and the preview of a drag. |
 | `OmarchyToggleFollow.qml` | Notices `Super + L`, so that the plugin lets go of the workspace. |
 | `BarWidget.qml` | The icon in the bar. It loads `Panel.qml` at once. |
@@ -338,6 +339,11 @@ Established by probing 0.56.2 and 0.57.2. The Lua stubs are at
   `omarchy restart shell` to test a change.
 - A `FileView` can stay silent for a missing path. `ConfigStore` confirms absence
   twice before it permits a first-run sync. A pending read never authorizes a write.
+- **Nothing reads without a limit.** The shell and Hyprland hold the full session,
+  so one large file must not fill their memory. The limits are at the top of
+  `Model.js`, and each one applies before the content is in memory. `FileView` has no
+  limit, so use `LimitedFile` and call `load()`. Use `hyprctlReadArgs` for a reply of
+  `hyprctl`, and give `file:read` in Lua a number. A test looks for the other forms.
 - **`Super + L` belongs to Omarchy, and the user's last choice wins.** The plugin
   only lets go of a workspace after it. It never takes one because of it. Three
   signs exist: a file for the workspace that says `floating`, a layout of Hyprland
@@ -353,6 +359,14 @@ Established by probing 0.56.2 and 0.57.2. The Lua stubs are at
 `ready` means a valid document loaded or two probes confirmed a first run.
 Read failures and malformed JSON preserve the last good document. Mutations and
 previews remain disabled before that first decision.
+
+`unread` means that the file on the disk has content that the plugin could not read.
+Nothing writes the file then, because it can be a hand edit with a typing error. The
+store tries again every 500 ms. A missing file is not `unread`.
+
+The watcher also reports each save of the same copy. `adopt` compares the fingerprint
+and keeps the document in memory then, because a drag can be ahead of the file. It
+still counts the revision, so that Hyprland gets a document that it refused before.
 
 Each config copy carries a fingerprint of its source text. A live sync checks
 the file before it changes Hyprland. This rejects stale copies from another panel.

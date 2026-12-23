@@ -138,6 +138,7 @@ Item {
     onTriggered: ensureDir.running = true
   }
 
+  // The command limits what it reads and prints. See omarchyToggleScanArgs.
   Process {
     id: scanProcess
     stdout: StdioCollector { id: scanReply; waitForEnd: true }

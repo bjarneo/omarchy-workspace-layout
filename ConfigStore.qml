@@ -18,6 +18,9 @@ Item {
 
   property var config: Model.defaultConfig()
   property bool ready: false
+  // The file on the disk has content that the plugin could not read. It can be a
+  // hand edit with a typing error, so nothing writes over it.
+  property bool unread: false
   property bool fromDisk: false
   property string lastError: ""
   property int missingReads: 0
@@ -37,9 +40,14 @@ Item {
   }
 
   // Persist and adopt in one step. Writes the normalized form, so what lands on
-  // disk is exactly what the plugin is running.
+  // disk is exactly what the plugin is running. A document that the plugin could
+  // not read again changes nothing.
   function save(document) {
-    if (!ready) return false
+    if (!ready || unread) return false
+    if (!Model.fitsOnDisk(Model.documentText(Model.normalizeConfig(document)))) {
+      lastError = "The change is not saved, because the layout config can have 1 MiB at most: " + path
+      return false
+    }
     apply(document)
     saveTries = 0
     write()
@@ -47,7 +55,7 @@ Item {
   }
 
   function write() {
-    var text = JSON.stringify(config, null, 2) + "\n"
+    var text = Model.documentText(config)
     sourceToken = Model.contentToken(text)
     file.setText(text)
   }
@@ -62,7 +70,7 @@ Item {
   // Edit through a callback that mutates a private copy. Saves callers from
   // hand-rolling a deep clone every time they change one weight.
   function mutate(change) {
-    if (!ready) return false
+    if (!ready || unread) return false
     var draft = JSON.parse(JSON.stringify(config))
     change(draft)
     return save(draft)
@@ -71,7 +79,7 @@ Item {
   // The in-memory equivalent of mutate(), for a drag in flight: the document
   // updates and the canvas follows, but nothing is written until release.
   function stage(change) {
-    if (!ready) return false
+    if (!ready || unread) return false
     var draft = JSON.parse(JSON.stringify(config))
     change(draft)
     apply(draft)
@@ -84,27 +92,44 @@ Item {
       if (!document || typeof document !== "object" || document instanceof Array) {
         throw new Error("The config must contain a JSON object")
       }
+      var token = Model.contentToken(text)
+      // The watcher also reports each save of this copy. The document in memory
+      // is that one, or a drag moved on from it, so it stays.
+      var own = ready && token === sourceToken
       fromDisk = true
       saveRetry.stop()
-      sourceToken = Model.contentToken(text)
+      sourceToken = token
       missingReads = 0
       lastError = ""
       retryRead = false
+      unread = false
       ready = true
-      apply(document)
+      if (own) revision++
+      else apply(document)
       loaded(true)
     } catch (error) {
-      lastError = "Cannot read the layout config. Correct the JSON in " + path
-      retryRead = true
+      keepFile("Cannot read the layout config. Correct the JSON in " + path)
       console.warn("workspace-layout:", lastError, error)
     }
   }
 
-  function readFailed(error) {
+  // The last good document stays in use, and the file stays as it is.
+  function keepFile(message) {
+    unread = true
     retryRead = true
-    lastError = error === FileViewError.FileNotFound
-      ? "The layout config is missing: " + path
-      : "Cannot read the layout config: " + path
+    saveRetry.stop()
+    lastError = message
+  }
+
+  // Without a file there is nothing to keep, so the next edit makes a new one.
+  function readFailed(error) {
+    if (error !== FileViewError.FileNotFound) {
+      keepFile("Cannot read the layout config: " + path)
+      return
+    }
+    unread = false
+    retryRead = true
+    lastError = "The layout config is missing: " + path
   }
 
   function finishPresence(exitCode, exitStatus) {
@@ -113,7 +138,7 @@ Item {
       missingReads = 0
       if (exitCode === 1 && retryRead) {
         retryRead = false
-        file.reload()
+        file.load()
       }
       return
     }
@@ -126,22 +151,22 @@ Item {
     loaded(false)
   }
 
-  FileView {
+  LimitedFile {
     id: file
     path: root.path
     watchChanges: true
     atomicWrites: true
-    printErrors: false
 
     onLoaded: root.adopt(text())
 
     onLoadFailed: function(error) { root.readFailed(error) }
+    onTooLarge: root.keepFile("The layout config has more than 1 MiB, so the plugin does not read it: " + path)
     onSaveFailed: root.saveFailed()
     onSaved: root.lastError = ""
 
     // text() is stale inside the change signal, so re-read and let onLoaded
     // parse fresh content. This is the path a hand-edit arrives on.
-    onFileChanged: reload()
+    onFileChanged: load()
   }
 
   Timer {
@@ -172,11 +197,9 @@ Item {
     onTriggered: {
       if (root.ready && root.retryRead) {
         root.retryRead = false
-        file.reload()
+        file.load()
       }
       else if (!root.ready && !presenceProbe.running) presenceProbe.running = true
     }
   }
-
-  Component.onCompleted: file.reload()
 }

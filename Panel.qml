@@ -59,7 +59,7 @@ Panel {
 
   readonly property var config: store.config
   readonly property var profile: Model.activeProfile(config)
-  readonly property bool editable: store.ready && !sync.swapping
+  readonly property bool editable: store.ready && !store.unread && !sync.swapping
   readonly property var layouts: config && config.layouts instanceof Array ? config.layouts : []
 
   readonly property bool assigningAll: assignTarget === "all"
@@ -1953,7 +1953,7 @@ Panel {
 
   Process {
     id: countProcess
-    command: ["hyprctl", "-j", "clients"]
+    command: Model.hyprctlReadArgs(["clients"])
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
@@ -2010,7 +2010,7 @@ Panel {
     running: true
     command: ["sh", "-c",
       "known='ghostty foot alacritty kitty wezterm'; " +
-      "first=$(grep -m1 -v '^#' \"${XDG_CONFIG_HOME:-$HOME/.config}/xdg-terminals.list\" 2>/dev/null); " +
+      "first=$(head -c 65536 \"${XDG_CONFIG_HOME:-$HOME/.config}/xdg-terminals.list\" 2>/dev/null | grep -m1 -v '^#'); " +
       "first=${first%.desktop}; first=${first##*.}; " +
       "for t in $known; do [ \"$t\" = \"$first\" ] && { echo $t; exit 0; }; done; " +
       "for t in $known; do command -v $t >/dev/null 2>&1 && { echo $t; exit 0; }; done"]
@@ -2022,7 +2022,7 @@ Panel {
 
   Process {
     id: captureProcess
-    command: ["sh", "-c", "hyprctl -j clients && printf '\\036' && hyprctl -j monitors"]
+    command: Model.hyprctlReadArgs(["clients", "monitors"])
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
