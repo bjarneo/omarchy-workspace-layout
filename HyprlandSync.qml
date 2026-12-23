@@ -263,7 +263,7 @@ Item {
       root.currentReleases.forEach(function(id) { delete Shared.state.released[id] })
       if (root.currentSync !== Shared.state.written) {
         Shared.state.written = root.currentSync
-        luaFile.setText(root.currentSync)
+        luaFile.save(root.currentSync)
       }
       root.settle()
       Shared.tell("noteRun", true)
@@ -399,26 +399,22 @@ Item {
   LimitedFile {
     id: monitorBlocksFile
     path: root.monitorBlocksPath
-    watchChanges: true
-    onFileChanged: load()
-    onLoaded: {
-      root.monitorBlocks = Model.parseMonitorBlocks(text())
+    watching: true
+    onLoaded: function(text) {
+      root.monitorBlocks = Model.parseMonitorBlocks(text)
       var first = !root.monitorBlocksLoaded
       root.monitorBlocksLoaded = true
       if (first) root.drive()
       else root.refresh()
     }
-    onLoadFailed: root.forgetBlocks()
-    onTooLarge: root.forgetBlocks()
+    onFailed: root.forgetBlocks()
   }
 
   // Without a read, `written` stays null, and the next sync writes the file.
   LimitedFile {
     id: luaFile
     path: root.luaPath
-    atomicWrites: true
-    watchChanges: false
-    onLoaded: if (Shared.state.written === null) Shared.state.written = text()
+    onLoaded: function(text) { if (Shared.state.written === null) Shared.state.written = text }
     onSaveFailed: {
       Shared.state.written = ""
       Shared.tell("adoptResult", "Cannot save the generated layouts: " + root.luaPath)
@@ -429,14 +425,15 @@ Item {
   LimitedFile {
     id: hyprlandLuaFile
     path: root.hyprlandLuaPath
-    atomicWrites: true
-    watchChanges: false
-    onLoaded: {
-      var current = text()
-      if (root.leads && Model.needsLoader(current)) setText(Model.withLoader(current))
+    onLoaded: function(text) { if (root.leads && Model.needsLoader(text)) save(Model.withLoader(text)) }
+    onFailed: function(reason) {
+      if (root.leads && reason !== "missing") root.loaderFailed()
     }
-    onSaveFailed: Shared.tell("adoptResult", "Cannot install the layout loader: " + root.hyprlandLuaPath)
-    onTooLarge: if (root.leads) Shared.tell("adoptResult", "Cannot install the layout loader, because the file has more than 1 MiB: " + root.hyprlandLuaPath)
+    onSaveFailed: root.loaderFailed()
+  }
+
+  function loaderFailed() {
+    Shared.tell("adoptResult", "Cannot install the layout loader: " + hyprlandLuaPath)
   }
 
   OmarchyToggleFollow {

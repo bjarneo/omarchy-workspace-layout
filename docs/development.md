@@ -14,7 +14,7 @@ documentation — read it yourself, or point a tool at it explicitly.
 | `Model.js` | All logic: geometry, config document, Lua generation. No QML — `node --test` runs it directly. |
 | `Shared.js` | What the copies of the plugin in one shell process share, and which copy leads. |
 | `ConfigStore.qml` | The JSON document on disk, normalized on every read. |
-| `LimitedFile.qml` | A `FileView` that asks for the size of the file before it loads. |
+| `LimitedFile.qml` | One text file: a bounded read, a watch and an atomic write. |
 | `HyprlandSync.qml` | Everything the plugin asks of Hyprland: syncs, app actions, swaps and the preview of a drag. |
 | `OmarchyToggleFollow.qml` | Notices `Super + L`, so that the plugin lets go of the workspace. |
 | `BarWidget.qml` | The icon in the bar. It loads `Panel.qml` at once. |
@@ -337,12 +337,18 @@ Established by probing 0.56.2 and 0.57.2. The Lua stubs are at
   sync, because `Service.qml` can be missing.
 - **`omarchy-shell shell reloadPlugins` keeps the old code in memory.** Use
   `omarchy restart shell` to test a change.
-- A `FileView` can stay silent for a missing path. `ConfigStore` confirms absence
-  twice before it permits a first-run sync. A pending read never authorizes a write.
+- A file can be missing for a moment while another program replaces it. `ConfigStore`
+  confirms absence twice before it permits a first-run sync. A pending read never
+  authorizes a write.
+- `FileView` skips a write when the text equals the last one it wrote, also when
+  another program changed the file since. `LimitedFile.save` clears the path first,
+  so that `FileView` forgets that text.
 - **Nothing reads without a limit.** The shell and Hyprland hold the full session,
   so one large file must not fill their memory. The limits are at the top of
   `Model.js`, and each one applies before the content is in memory. `FileView` has no
-  limit, so use `LimitedFile` and call `load()`. Use `hyprctlReadArgs` for a reply of
+  limit, so `LimitedFile` uses it only to watch and to write. A size check before a
+  `FileView` read is not enough, because the file can change in between. The read has
+  to stop by itself, as `head -c` does. Use `hyprctlReadArgs` for a reply of
   `hyprctl`, and give `file:read` in Lua a number. A test looks for the other forms.
 - **`Super + L` belongs to Omarchy, and the user's last choice wins.** The plugin
   only lets go of a workspace after it. It never takes one because of it. Three

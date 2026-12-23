@@ -4023,10 +4023,9 @@ function storeFixture() {
     unread: false, lastError: "", revision: 0, missingReads: 0, saveTries: 0, retryRead: false, sourceToken: "missing",
     saveRetry: { running: false, restart() { this.running = true }, stop() { this.running = false } },
     path: "/config/workspace-layout.json", loads: [], writes: [],
-    FileViewError: { FileNotFound: 2, PermissionDenied: 3 },
     console: { warn() {} },
     loaded(existed) { state.loads.push(existed) },
-    file: { setText(text) { state.writes.push(text) }, load() {} }
+    file: { save(text) { state.writes.push(text) }, load() {} }
   }
   state.root = state
   for (const name of ["apply", "save", "write", "saveFailed", "mutate", "stage", "adopt", "readFailed", "keepFile", "finishPresence"]) {
@@ -4094,8 +4093,8 @@ test("read failures and invalid JSON preserve the last good custom config", () =
   })
   store.adopt(JSON.stringify(custom))
   assert.equal(store.fromDisk, true)
-  for (const error of [store.FileViewError.FileNotFound, store.FileViewError.PermissionDenied]) {
-    store.readFailed(error)
+  for (const reason of ["missing", "unreadable", "large"]) {
+    store.readFailed(reason)
     store.finishPresence(0, 0)
     store.finishPresence(0, 0)
     assert.deepEqual(store.config, custom)
@@ -4132,8 +4131,8 @@ test("nothing writes over a config that the plugin cannot read", () => {
   const edit = () => store.mutate(draft => { draft.profiles[0].assignments = { 2: "focus" } })
   const causes = {
     "a typing error": () => store.adopt('{ "mine": [1, 2, }'),
-    "no permission": () => store.readFailed(store.FileViewError.PermissionDenied),
-    "too large": () => store.keepFile("The layout config has more than 1 MiB")
+    "no permission": () => store.readFailed("unreadable"),
+    "too large": () => store.readFailed("large")
   }
   for (const [name, fail] of Object.entries(causes)) {
     store.adopt("{}")
@@ -4152,8 +4151,15 @@ test("nothing writes over a config that the plugin cannot read", () => {
   store.adopt("{}")
   assert.deepEqual([store.lastError, edit()], ["", true])
   store.adopt("{")
-  store.readFailed(store.FileViewError.FileNotFound)
+  store.readFailed("missing")
   assert.equal(edit(), true)
+  // The same at the start, when the user deletes a file that never loaded.
+  const first = storeFixture()
+  first.adopt("{")
+  assert.deepEqual([first.ready, first.unread], [false, true])
+  first.finishPresence(0, 0)
+  first.finishPresence(0, 0)
+  assert.deepEqual([first.ready, first.unread, first.lastError], [true, false, ""])
   const qml = fs.readFileSync(path.join(__dirname, "..", "Panel.qml"), "utf8")
   assert.match(qml, /property bool editable: store\.ready && !store\.unread && /)
 })
@@ -4454,8 +4460,14 @@ test("nothing reads a file or a reply without a limit", () => {
   const root = path.join(__dirname, "..")
   for (const name of fs.readdirSync(root).filter((file) => file.endsWith(".qml"))) {
     const qml = fs.readFileSync(path.join(root, name), "utf8")
-    // FileView has no limit, so LimitedFile is the only one that uses it.
-    if (name !== "LimitedFile.qml") assert.doesNotMatch(qml, /\bFileView\s*\{|\.reload\(\)/, name)
+    // FileView has no limit, so only LimitedFile has one, to watch and to write.
+    const views = qml.split(/\bFileView\s*\{/).slice(1).map((part) => part.slice(0, part.indexOf("\n  }")))
+    assert.equal(views.length, name === "LimitedFile.qml" ? 2 : 0, name)
+    for (const view of views) {
+      assert.match(view, /preload: false/)
+      assert.doesNotMatch(view, /onLoaded|blockLoading|blockAllReads/)
+    }
+    assert.doesNotMatch(qml, /\b(watcher|writer)\.(text|data)\b/, name)
     assert.doesNotMatch(qml, /"hyprctl", "-j"|hyprctl -j/, name)
     assert.doesNotMatch(qml, /\bcat /, name)
   }
@@ -4464,33 +4476,120 @@ test("nothing reads a file or a reply without a limit", () => {
   assert.doesNotMatch(lua, /:read\(\s*["']/, "read('a') takes the whole file")
 })
 
-test("a file loads only after its size is known", () => {
-  const file = { limit: 100, probeAgain: false, sizeProbe: { running: false }, calls: [],
-    reload() { file.calls.push("reload") }, text() { file.calls.push("text") }, tooLarge() { file.calls.push("tooLarge") } }
-  for (const name of ["load", "sized"]) file[name] = qmlFunction("LimitedFile.qml", name, file)
-  const probe = (exitCode, size) => {
-    assert.equal(file.sizeProbe.running, true)
-    file.sizeProbe.running = false
-    file.calls = []
-    file.sized(exitCode, size)
-    return file.calls.join(" ")
+// One LimitedFile. `reader` and `writer` stand for the process and the FileView.
+function fileFixture() {
+  const file = {
+    Model, path: "/config/file", watching: true, writing: false, again: false, outdated: false, calls: [],
+    watcher: { reload() {} }, reader: { running: false },
+    writer: {
+      paths: [], set path(value) { this.paths.push(value) },
+      setText(text) { file.calls.push("write " + text) }
+    }
   }
-  const load = (exitCode, size) => {
+  for (const name of ["loaded", "failed", "saved", "saveFailed"]) {
+    file[name] = (value) => file.calls.push(value === undefined ? name : name + " " + value)
+  }
+  for (const name of ["load", "arrived", "save", "written"]) file[name] = qmlFunction("LimitedFile.qml", name, file)
+  file.reply = (exitCode, bytes, text) => {
+    assert.equal(file.reader.running, true)
+    file.reader.running = false
+    file.arrived(exitCode, bytes, text)
+  }
+  file.told = () => file.calls.splice(0).join(", ")
+  return file
+}
+
+test("only a complete read inside the limit loads", () => {
+  const file = fileFixture()
+  const load = (exitCode, bytes) => {
     file.load()
-    return probe(exitCode, size)
+    file.reply(exitCode, bytes, "text")
+    return file.told()
   }
-  assert.equal(load(0, "100\n"), "reload text")
-  assert.equal(load(0, "0\n"), "reload text")
-  assert.equal(load(0, "101\n"), "tooLarge")
-  assert.equal(load(0, ""), "tooLarge")
-  // A missing file. FileView reports it.
-  assert.equal(load(1, ""), "reload text")
-  // The file grew while the probe ran, so that size does not count.
+  assert.equal(load(0, 0), "loaded text")
+  assert.equal(load(0, Model.MAX_FILE_BYTES), "loaded text")
+  assert.equal(load(0, Model.MAX_FILE_BYTES + 1), "failed large")
+  // A reply without a size is not a small file.
+  assert.equal(load(0, undefined), "failed large")
+  assert.equal(load(2, 0), "failed missing")
+  // No failure loads something, whatever the process printed before it.
+  for (const exitCode of [1, 3, 15, 127]) assert.equal(load(exitCode, 10), "failed unreadable")
+})
+
+test("a read and a write of one file do not mix", () => {
+  const file = fileFixture()
+  // The file changed during the read, so only the second read counts.
   file.load()
   file.load()
-  assert.equal(probe(0, "10\n"), "")
-  assert.equal(probe(0, "500\n"), "tooLarge")
-  assert.equal(file.sizeProbe.running, false)
+  file.reply(0, 3, "old")
+  assert.equal(file.told(), "")
+  file.reply(0, 3, "new")
+  assert.equal(file.told(), "loaded new")
+  // A save during a read. The read has the content from before.
+  file.load()
+  file.save("mine")
+  file.reply(0, 3, "old")
+  assert.equal(file.told(), "write mine")
+  // The watcher reports the save before the write says that it is done.
+  file.load()
+  assert.equal(file.reader.running, false)
+  file.written(true)
+  assert.equal(file.told(), "saved")
+  file.reply(0, 4, "mine")
+  assert.equal(file.told(), "loaded mine")
+  // A failed write. The caller tries again, and the old file does not undo that.
+  file.load()
+  file.save("next")
+  file.load()
+  file.written(false)
+  file.reply(0, 4, "mine")
+  assert.deepEqual([file.told(), file.reader.running], ["write next, saveFailed", false])
+  // FileView skips a text that it knows, so it has to forget the text before each write.
+  assert.deepEqual(file.writer.paths, ["", "/config/file", "", "/config/file"])
+  // The plugin does not write what it could not read again.
+  file.save("x".repeat(Model.MAX_FILE_BYTES + 1))
+  assert.deepEqual([file.told(), file.writing], ["saveFailed", false])
+})
+
+test("the read command opens a file one time and stops after the limit", () => {
+  const dir = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "wsl-read-"))
+  const at = (name) => path.join(dir, name)
+  const read = (name) => {
+    const args = Model.limitedReadArgs(at(name))
+    const run = childProcess.spawnSync(args[0], args.slice(1), { maxBuffer: 1 << 26, timeout: 5000 })
+    return [run.status, run.stdout.length]
+  }
+  try {
+    fs.writeFileSync(at("small"), "{}")
+    fs.writeFileSync(at("empty"), "")
+    fs.writeFileSync(at("full"), Buffer.alloc(Model.MAX_FILE_BYTES))
+    fs.writeFileSync(at("huge"), "")
+    fs.truncateSync(at("huge"), 2 ** 40)
+    fs.symlinkSync("small", at("link"))
+    fs.symlinkSync("nothing", at("broken"))
+    fs.symlinkSync("/dev/zero", at("device"))
+    fs.mkdirSync(at("folder"))
+    fs.writeFileSync(at("-n"), "text")
+    childProcess.spawnSync("mkfifo", [at("pipe")])
+    assert.deepEqual(read("small"), [0, 2])
+    assert.deepEqual(read("link"), [0, 2])
+    assert.deepEqual(read("empty"), [0, 0])
+    assert.deepEqual(read("-n"), [0, 4])
+    assert.deepEqual(read("full"), [0, Model.MAX_FILE_BYTES])
+    assert.deepEqual(read("huge"), [0, Model.MAX_FILE_BYTES + 1])
+    assert.deepEqual(read("nothing"), [2, 0])
+    for (const name of ["broken", "device", "folder", "pipe"]) assert.deepEqual(read(name), [3, 0], name)
+
+    // A file that grows as fast as it can while the command reads it.
+    fs.writeFileSync(at("grows"), "{}")
+    const writer = childProcess.spawn("sh", ["-c", 'head -c 50000000 /dev/zero >> "$1"', "grow", at("grows")])
+    let last = 0
+    for (let i = 0; i < 200 && last <= Model.MAX_FILE_BYTES; i++) last = read("grows")[1]
+    writer.kill()
+    assert.equal(last, Model.MAX_FILE_BYTES + 1)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test("a reply of hyprctl has a limit, and a failure stays a failure", () => {
@@ -5000,7 +5099,7 @@ test("the guard and the runtime read a limited part of a file", { skip: !luaAvai
       fs.writeFileSync(file, text)
       assert.equal(guard(Model.contentToken(text)), "applied")
     }
-    // LimitedFile does not load this one, so no copy of the plugin has its token.
+    // No copy of the plugin loads this one, so none has its token.
     fs.writeFileSync(file, "x".repeat(Model.MAX_FILE_BYTES + 5))
     assert.throws(() => guard(Model.contentToken("x".repeat(Model.MAX_FILE_BYTES))), /config changed/)
     fs.rmSync(file)

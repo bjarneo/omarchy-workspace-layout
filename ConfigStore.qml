@@ -57,7 +57,7 @@ Item {
   function write() {
     var text = Model.documentText(config)
     sourceToken = Model.contentToken(text)
-    file.setText(text)
+    file.save(text)
   }
 
   // Hyprland gets nothing that is not on the disk. So one failed write would
@@ -122,9 +122,11 @@ Item {
   }
 
   // Without a file there is nothing to keep, so the next edit makes a new one.
-  function readFailed(error) {
-    if (error !== FileViewError.FileNotFound) {
-      keepFile("Cannot read the layout config: " + path)
+  function readFailed(reason) {
+    if (reason !== "missing") {
+      keepFile((reason === "large"
+        ? "The layout config has more than 1 MiB, so the plugin does not read it: "
+        : "Cannot read the layout config: ") + path)
       return
     }
     unread = false
@@ -146,6 +148,7 @@ Item {
     if (missingReads < 2) return
     lastError = ""
     retryRead = false
+    unread = false
     ready = true
     revision++
     loaded(false)
@@ -154,19 +157,12 @@ Item {
   LimitedFile {
     id: file
     path: root.path
-    watchChanges: true
-    atomicWrites: true
-
-    onLoaded: root.adopt(text())
-
-    onLoadFailed: function(error) { root.readFailed(error) }
-    onTooLarge: root.keepFile("The layout config has more than 1 MiB, so the plugin does not read it: " + path)
+    // A hand edit arrives here.
+    watching: true
+    onLoaded: function(text) { root.adopt(text) }
+    onFailed: function(reason) { root.readFailed(reason) }
     onSaveFailed: root.saveFailed()
     onSaved: root.lastError = ""
-
-    // text() is stale inside the change signal, so re-read and let onLoaded
-    // parse fresh content. This is the path a hand-edit arrives on.
-    onFileChanged: load()
   }
 
   Timer {
@@ -178,7 +174,8 @@ Item {
     }
   }
 
-  // FileView can remain silent for a missing path. Confirm absence twice.
+  // A file can be missing for a moment while another program replaces it.
+  // Confirm absence twice.
   // An existing file, a broken symlink, and an inaccessible parent are not first runs.
   Process {
     id: presenceProbe

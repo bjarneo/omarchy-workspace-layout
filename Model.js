@@ -4935,6 +4935,17 @@ function evalPayload(lua) {
   return "do\n" + String(lua) + "\nend"
 }
 
+// The command that prints a file, and stops one byte after MAX_FILE_BYTES. That
+// byte shows that the file is too large. The command opens the file one time, so
+// a file that grows or changes in the meantime cannot pass the limit. Exit 2
+// means that nothing is at the path. A link without its target is something: the
+// folder with the dotfiles can be missing for a moment.
+function limitedReadArgs(path) {
+  return ["sh", "-c",
+    '[ -e "$1" ] || [ -L "$1" ] || exit 2; [ -f "$1" ] || exit 3; exec head -c "$2" -- "$1"',
+    "workspace-layout-read", String(path), String(MAX_FILE_BYTES + 1)]
+}
+
 // The command that reads `hyprctl -j` for each name, with a record separator
 // between the replies. Each window picks its own title, so the size of a reply
 // needs a limit. A reply that is cut off makes hyprctl fail, and so does the
@@ -5178,6 +5189,7 @@ if (typeof module !== "undefined") {
     contentToken: contentToken,
     guardConfigLua: guardConfigLua,
     evalPayload: evalPayload,
+    limitedReadArgs: limitedReadArgs,
     hyprctlReadArgs: hyprctlReadArgs,
     hyprctlEvalArgs: hyprctlEvalArgs,
     focusWorkspaceCommand: focusWorkspaceCommand,

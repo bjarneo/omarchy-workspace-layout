@@ -1,5 +1,9 @@
 # Features
 
+## Version 1.5.2
+
+- The limit for a file also holds when the file changes while the plugin reads it.
+
 ## Version 1.5.1
 
 - The plugin has a limit for each file and each reply that it reads. A large file
