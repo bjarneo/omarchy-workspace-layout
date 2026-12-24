@@ -928,6 +928,28 @@ test("a swap of two tiles moves the windows that are in them", { skip: !luaAvail
   assert.equal(out.trim(), "address:0xa address:0xb")
 })
 
+test("a trade leaves the pointer where it is", { skip: !luaAvailable }, () => {
+  runLua(`${lua_prelude()}
+local pointer, moves = { x = 10, y = 20 }, 0
+hl.get_cursor_pos = function() return { x = pointer.x, y = pointer.y } end
+hl.dsp.cursor = { move = function(at) return function() pointer, moves = { x = at.x, y = at.y }, moves + 1 end end }
+hl.dsp.window.swap = function() return function() if not still then pointer = { x = 500, y = 500 } end end end
+hl.dispatch = function(action) action() end
+${Model.LUA_RUNTIME}
+W.windows = { ["1"] = { "0xa", "0xb", "0xc" } }
+${Model.swapWindowsLua("1", 1, 2)}
+assert(pointer.x == 10 and pointer.y == 20 and moves == 1)
+${Model.arrangeWindowsLua(1, ["0xc", "0xa", "0xb"])}
+assert(pointer.x == 10 and pointer.y == 20 and moves == 2, "one move after all trades")
+-- With cursor.no_warps, Hyprland does not move it, so there is nothing to put back.
+still = true
+${Model.swapWindowsLua("1", 1, 2)}
+assert(moves == 2)
+hl.get_cursor_pos = nil
+${Model.swapWindowsLua("1", 1, 2)}
+`)
+})
+
 // --------------------------------------------------------------- geometry
 
 function totalArea(rects) {
@@ -1581,6 +1603,62 @@ test("the live preview payload is a no-op when the runtime is not loaded", () =>
   assert.match(lua, /local W = _G\.__omarchy_wsl/)
   assert.match(lua, /^if W then$/m)
   assert.ok(!lua.includes("W.register("), "a drag must not re-register layouts")
+})
+
+test("the first drag on a shipped layout moves the windows of its workspace", { skip: !luaAvailable }, () => {
+  // The drag edits a copy, and Hyprland still runs the shipped layout.
+  const copy = { id: "custom-1", weights: [70, 30] }
+  const out = runLua([
+    lua_prelude(),
+    "local function widths(ws, id)",
+    "  local out = {}",
+    "  local function target() return { window = { address = '0x1', class = 'a', workspace = ws },",
+    "    place = function(_, box) out[#out + 1] = box.w end } end",
+    "  _G.__omarchy_wsl.place(id, { area = { x = 0, y = 0, w = 100, h = 100 }, targets = { target(), target() } })",
+    "  print(table.concat(out, ' '))",
+    "end",
+    "local one, web = { id = 1, name = '1' }, { id = -1337, name = 'web' }",
+    Model.LUA_RUNTIME, Model.layoutSpecLua({ id: "even", weights: [50, 50] }),
+    "widths(one, 'even')",
+    Model.livePreviewLua(copy, "1"), "widths(one, 'even') widths(web, 'even') widths(one, 'custom-1')",
+    Model.livePreviewLua(copy, "name:web"), "widths(one, 'even') widths(web, 'even')",
+    // The workspace has a layout of its own, and the drag edits the one of the monitor.
+    Model.livePreviewLua(copy, null), "widths(one, 'even')",
+    // The sync after the drag ends the preview.
+    Model.livePreviewLua(copy, "1"), Model.LUA_RUNTIME, Model.layoutSpecLua({ id: "even", weights: [50, 50] }),
+    "widths(one, 'even')"
+  ].join("\n"))
+  assert.deepEqual(out.trim().split("\n"),
+    ["50 50", "70 30", "50 50", "70 30", "50 50", "70 30", "50 50", "50 50"])
+})
+
+test("a drag previews the workspace only when that workspace uses the edited layout", () => {
+  const staged = (target, change, id = "main") => {
+    const config = Model.defaultConfig()
+    config.layouts.push({ id: "custom-1", name: "Mine", weights: [60, 40], cells: [[100], [100]] })
+    change(Model.activeProfile(config))
+    const panel = {
+      Model, assignTarget: target, selectedWorkspace: "2", selectedMonitor: "DP-1", selectedWindowCount: 2,
+      workspaceMonitors: { 2: "DP-1" }, selectedLayout: Model.findLayout(config, id),
+      store: { config, stage(edit) { edit(config) } }, calls: [],
+      sync: { preview(layout, workspace) { panel.calls.push([Model.isPreset(layout.id), layout.weights, workspace]) } }
+    }
+    panel.root = panel
+    for (const name of ["claim", "forkPreset", "stageShape"]) panel[name] = qmlFunction("Panel.qml", name, panel)
+    panel.stageShape([70, 30], panel.selectedLayout.cells)
+    return panel.calls
+  }
+  assert.deepEqual(staged("workspace", (profile) => { profile.assignments = { 2: "main" } }), [[false, [70, 30], "2"]])
+  assert.deepEqual(staged("monitor", (profile) => { profile.monitors = { "DP-1": "main" } }), [[false, [70, 30], "2"]])
+  assert.deepEqual(staged("all", (profile) => { profile.fallback = "main" }), [[false, [70, 30], "2"]])
+  // The copy goes to each workspace on the monitor, also to one with its own layout.
+  const own = (id) => (profile) => {
+    profile.monitors = { "DP-1": id }
+    profile.assignments = { 2: "grid" }
+  }
+  assert.deepEqual(staged("monitor", own("main")), [[false, [70, 30], "2"]])
+  // A layout that is no longer shipped has no new copy, so the workspace keeps its own.
+  assert.deepEqual(staged("monitor", own("custom-1"), "custom-1"), [[false, [70, 30], null]])
 })
 
 test("a hostile name cannot break out of the generated Lua", () => {

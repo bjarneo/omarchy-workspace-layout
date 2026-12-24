@@ -1028,7 +1028,11 @@ Panel {
       edited = root.forkPreset(draft, sourceId)
       Model.applyShape(draft, edited, shape, root.workspaceMonitors)
     })
-    sync.preview(Model.findLayout(store.config, edited))
+    // With a monitor or all workspaces as the target, this workspace can have a
+    // layout of its own. The drag does not change its windows then.
+    var shows = Model.isWorkspaceManaged(store.config, selectedWorkspace, selectedMonitor)
+      && Model.layoutIdForWorkspace(store.config, selectedWorkspace, selectedMonitor) === edited
+    sync.preview(Model.findLayout(store.config, edited), shows ? selectedWorkspace : null)
   }
 
   function stageWeights(weights) {

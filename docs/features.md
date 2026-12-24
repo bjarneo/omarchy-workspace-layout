@@ -1,5 +1,12 @@
 # Features
 
+## Version 1.5.3
+
+- The windows also follow the first drag on a layout that comes with the plugin.
+  Before, they moved only after you let go.
+- The pointer stays where it is when you drag a place onto another. Before, it
+  jumped to the window that moved.
+
 ## Version 1.5.2
 
 - The limit for a file also holds when the file changes while the plugin reads it.

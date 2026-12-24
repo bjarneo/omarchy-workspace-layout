@@ -176,10 +176,11 @@ Established by probing 0.56.2 and 0.57.2. The Lua stubs are at
   layouts that Hyprland reports with the ones that ran before.
 - `layout = ""` in a workspace rule means dwindle. It does not mean "the default".
 - `hl.dsp.window.swap({ window = …, target = … })` trades two windows on a Lua
-  layout. Both take `"address:0x…"`.
+  layout. Both take `"address:0x…"`. It also moves the pointer to the window, so
+  `hold_pointer` in the runtime puts the pointer back.
 - **`group:add(win)` puts the window in front, and the old one loses the focus.**
   Nothing gives it back, not even `group.active`. `change_groups` in the runtime
-  does. `hl.dsp.focus` also moves the pointer, so the pointer goes back too.
+  does. `hl.dsp.focus` also moves the pointer, so `hold_pointer` is around it too.
 - **A move of one tab to another workspace moves the full group.** So does a float.
   `gatherAppLua` takes the app out of the group first.
 - **A new window is a tab of the group that has the focus.** That is
@@ -478,6 +479,11 @@ it. `isPreset` judges by **id**, not by content: comparing shapes sounds
 cleverer, but then a preset edited last week is quietly no longer a preset and
 the next drag rewrites it on every workspace using it. Judging by id also makes
 the per-frame call safe, since a `custom-…` copy is never a preset.
+
+**The workspace runs the shipped layout until the drag ends.** The rule for the
+copy comes with the sync after the drag. Until then, `livePreviewLua` sets
+`W.staged`, and `W.place` uses the copy for that one workspace. The sync clears
+`W.staged` with the new runtime. A rule on each frame would start the layout again.
 
 **A terminal app is a command, not a window.** A `Terminal=true` desktop entry
 run bare exits the moment it finds no tty, and run in a terminal its window

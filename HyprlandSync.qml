@@ -282,10 +282,11 @@ Item {
     onTriggered: root.drive()
   }
 
-  function preview(layout) {
+  // `workspaceId` is the workspace that shows the layout, or null.
+  function preview(layout, workspaceId) {
     if (!active || swapping || !layout) return
     forgetApplied()
-    pendingPreview = Model.livePreviewLua(layout)
+    pendingPreview = Model.livePreviewLua(layout, workspaceId)
     flushPreview()
   }
 
